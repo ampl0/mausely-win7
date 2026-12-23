@@ -70,3 +70,29 @@ Verified on Linux (not on a Windows 7 machine):
 Build: `./build-win7.sh` (needs nightly + rust-src, MinGW import libs, gcc and
 binutils under ../mingw; tract-linalg compiles CPU kernels with
 `x86_64-w64-mingw32-gcc` / `i686-w64-mingw32-gcc`).
+
+## GUI (live view + instructions)
+
+- `src/live.rs`: the live pipeline moved to a worker thread with a shared
+  snapshot (camera frame, landmarks, gesture probs, engine pose, control state,
+  fps, timings, fist hold progress, errors). Console mode and GUI use it.
+- `src/gui.rs`: native Win32/GDI window (raw FFI to user32/gdi32, no new crate):
+  - left: mirrored live camera picture (StretchDIBits, double buffered) with
+    the 21 hand landmarks and bones drawn on top; "LIVE + fps" badge; error
+    banner; "Show your hand to the camera" hint;
+  - under it: confidence bars for the 5 gestures;
+  - right: control state box (green ON / gray OFF paused / red ERROR), current
+    gesture, fist-hold progress bar, hand/fps/track/camera/cursor info, full
+    instructions (how to start + gesture list), buttons "Turn control ON/OFF"
+    and "Exit";
+  - timer refreshes at ~25 Hz; worker updates the snapshot each frame.
+  - default start (no arguments) opens the GUI; `--camera N` opens the GUI on
+    camera N; `--console [N]` keeps the old text mode; `--help` updated.
+  - the black console window is hidden automatically only when the process is
+    the sole user of its console (double-click start).
+- Verified here: x64 and i686 release builds succeed; PE check shows subsystem
+  6.0, added imports GDI32.dll and USER32.dll only, no WinRT / Win8+ symbols
+  (no GetDpiForWindow, no api-ms-win-*).
+- NOT verified here: the GUI has not been run on Windows 7 (no Windows, no
+  Wine in this container). Window drawing, button clicks, webcam view and
+  real mouse control still need a check on the target Windows 7 PC.

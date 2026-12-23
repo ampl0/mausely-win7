@@ -28,9 +28,18 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
    ```
    mausely-x86_64-win7.exe
    ```
-   It starts **paused**. Hold a fist for ~1 second to turn control ON.
-   `Ctrl+Alt+M` also toggles control. `ESC` quits. The console prints fps and
-   timing every 2 seconds.
+   A window opens (native Win32/GDI, no extra DLL):
+   - left: live camera view with the hand skeleton drawn on it;
+   - below: confidence bars for the 5 gestures;
+   - right: control state (green = ON, gray = OFF), current gesture,
+     fps / timing, and the full instructions;
+   - buttons: "Turn control ON/OFF" and "Exit".
+
+   It starts **paused**. Hold a fist for ~1 second (the green bar under
+   "CURRENT GESTURE" fills) to turn control ON. `Ctrl+Alt+M` or the button
+   toggles control. `ESC` (window in front) or the close button quits.
+   When started from a command prompt, the console stays; when started by
+   double-click, the black console window is hidden automatically.
 
 | Gesture | Action |
 |---|---|
@@ -43,7 +52,8 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
 Other commands:
 ```
 mausely-x86_64-win7.exe --list-cameras
-mausely-x86_64-win7.exe --camera 1
+mausely-x86_64-win7.exe --camera 1        (GUI with camera #1)
+mausely-x86_64-win7.exe --console [N]     (text-only console mode, ESC quits)
 mausely-x86_64-win7.exe --image testimages\fist.jpg
 mausely-x86_64-win7.exe --selftest
 mausely-x86_64-win7.exe --benchmark 200
@@ -68,9 +78,10 @@ On 32-bit Windows use `mausely-i686-win7.exe`.
   toggle), One Euro / learned smoother, cursor mapper.
 
 Build script: `./build-win7.sh` (see [TESTING.md](TESTING.md) for details).
-Source layout: `src/core` logic (`features.rs`, `gesture.rs`, `mouse.rs`,
-`smoother.rs`, `mlp.rs`), `src/vision.rs`, `src/classifier.rs`,
-`src/camera.rs`, `src/win7.rs`, `src/main.rs`.
+Source layout: core logic (`src/features.rs`, `src/gesture.rs`, `src/mouse.rs`,
+`src/smoother.rs`, `src/mlp.rs`), `src/vision.rs`, `src/classifier.rs`,
+`src/camera.rs`, `src/win7.rs`, `src/live.rs` (shared worker pipeline),
+`src/gui.rs` (Win32/GDI window), `src/main.rs` (CLI modes).
 
 ## Verified / not verified
 
