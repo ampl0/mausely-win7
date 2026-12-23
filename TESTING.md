@@ -96,3 +96,27 @@ binutils under ../mingw; tract-linalg compiles CPU kernels with
 - NOT verified here: the GUI has not been run on Windows 7 (no Windows, no
   Wine in this container). Window drawing, button clicks, webcam view and
   real mouse control still need a check on the target Windows 7 PC.
+
+## Index-finger control, settings, calibration, test mode
+
+- `src/settings.rs`: pointer mode (index fingertip / palm), stability
+  (smoothing), speed limit, dead zone, active hand area; saved in
+  `mausely.ini` next to the EXE (`MAUSELY_SETTINGS` overrides the path).
+- `src/live.rs`: cursor target from the index fingertip (landmark 8) by
+  default, One Euro smoothing + speed limit + dead zone per frame; active
+  area clamp; calibration (two fingertip points -> area) and reset; test
+  mode (fake mouse: real `SendInput` calls are skipped); gesture engine is
+  paused and buttons are released while calibrating.
+- `src/gui.rs`: right panel grew a SETTINGS block: pointer mode button, -/+
+  buttons for stability, speed limit and dead zone, "Calibrate area" /
+  "Set point 1/2" / "Reset area", "Test mode: ON/OFF (fake mouse)". Camera
+  view draws the active area outline, calibration points and the fingertip.
+  Test mode replaces the camera view with a fake screen: drawn pointer, LEFT /
+  RIGHT rings, last action text and "real mouse is not touched" header.
+- Main window style now includes WS_CLIPCHILDREN so the 40 ms repaint does not
+  paint over the child buttons.
+- Verified here: `cargo test --offline` 7 passed (settings round-trip and
+  clamp; speed limit and dead zone); both Windows 7 targets build;
+  PE check: subsystem 6.0, imports unchanged (Win7 DLLs only).
+- NOT verified here: GUI has not run on Windows (no Windows/Wine). Calibration
+  clicks, test mode drawing and the new settings need a real check on PC.

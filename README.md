@@ -29,11 +29,13 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
    mausely-x86_64-win7.exe
    ```
    A window opens (native Win32/GDI, no extra DLL):
-   - left: live camera view with the hand skeleton drawn on it;
+   - left: live camera view with the hand skeleton drawn on it and an outline
+     of the active hand area (in test mode: a fake desktop with a drawn
+     mouse pointer - see "Settings, calibration and test mode" below);
    - below: confidence bars for the 5 gestures;
    - right: control state (green = ON, gray = OFF), current gesture,
-     fps / timing, and the full instructions;
-   - buttons: "Turn control ON/OFF" and "Exit".
+     fps / timing, the instructions, and the settings buttons;
+   - buttons: "Turn control ON/OFF", "Exit" and the settings rows.
 
    It starts **paused**. Hold a fist for ~1 second (the green bar under
    "CURRENT GESTURE" fills) to turn control ON. `Ctrl+Alt+M` or the button
@@ -43,7 +45,8 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
 
 | Gesture | Action |
 |---|---|
-| Open hand | Move the cursor |
+| Index fingertip | Move the cursor (default pointer mode) |
+| Open hand | Move the cursor (palm mode) |
 | Thumb + index pinch | Left click; keep pinching and move to drag |
 | Thumb + middle pinch | Right click |
 | V sign | Scroll |
@@ -59,6 +62,25 @@ mausely-x86_64-win7.exe --selftest
 mausely-x86_64-win7.exe --benchmark 200
 ```
 On 32-bit Windows use `mausely-i686-win7.exe`.
+
+## Settings, calibration and test mode
+
+In the window, the right panel has a "SETTINGS" section. All settings are
+saved in `mausely.ini` next to the EXE and load again on the next start.
+
+| Control | Effect |
+|---|---|
+| Pointer: INDEX FINGERTIP / PALM CENTRE | What moves the cursor: the tip of the index finger, or the middle of the palm. |
+| Stability - / + (1..10) | More = smoother and slower pointer. Less = quicker and less smooth. |
+| Speed limit - / + (1..10) | Fastest cursor move per second. Stops the pointer from jumping across the screen. |
+| Dead zone - / + (0..10) | Ignore small hand moves (2 screen pixels per step). |
+| Calibrate area | Two points: point the index finger at one corner of your working area, click "Set point 1"; move to the opposite corner, click "Set point 2". The area is saved. |
+| Reset area | Back to the default middle area of the picture. |
+| Test mode: ON (fake mouse) | The left side shows a fake screen with a drawn mouse pointer, LEFT / RIGHT button state and the last action. The real mouse is NOT moved. |
+
+While calibrating, gestures are paused and the pointer is frozen. The pointer
+stays inside the calibrated area. The green outline on the camera picture
+shows the active area.
 
 ## How it is built
 

@@ -9,6 +9,7 @@ pub mod features;
 pub mod geometry;
 pub mod gesture;
 pub mod mouse;
+pub mod settings;
 pub mod smoother;
 pub mod vision;
 #[cfg(windows)]

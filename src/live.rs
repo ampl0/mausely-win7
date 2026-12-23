@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use mausely_core::camera::Camera;
-use mausely_core::classifier::{AiSmoother, GestureClassifier};
+use mausely_core::classifier::GestureClassifier;
 use mausely_core::features::compute_features;
 use mausely_core::geometry::{Landmarks, Vec2};
-use mausely_core::gesture::{EngineInput, GestureConfig, GestureEngine, Pose};
-use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType};
+use mausely_core::gesture::{EngineInput, GestureEngine, Pose};
+use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
+use mausely_core::settings::{self, PointerMode, Settings};
 use mausely_core::smoother::OneEuroFilter;
 use mausely_core::vision::{Frame, HandTracker, TrackerTimes};
 use mausely_core::win7;
@@ -38,9 +39,32 @@ pub struct Snapshot {
     pub fps: f64,
     pub palm_ms: f64,
     pub lm_ms: f64,
+    /// Pointer position in screen pixels (real cursor, or the fake one in test mode).
     pub cursor: Vec2,
     pub fist_progress: f32,
     pub frames: u64,
+    /// Settings active for this frame.
+    pub settings: Settings,
+    /// Test mode: the fake mouse is used and the real mouse is NOT moved.
+    pub test_mode: bool,
+    /// The hand moved faster than the speed limit (pointer was held back).
+    pub speed_limited: bool,
+    /// Left / right button pressed by the gesture engine.
+    pub left_down: bool,
+    pub right_down: bool,
+    /// Index fingertip in the mirrored picture, normalized 0..1.
+    pub index_tip: Option<Vec2>,
+    /// Text of the last mouse action (shown in the test window).
+    pub last_action: String,
+    /// Screen size used for mapping (virtual desktop).
+    pub screen: ScreenRect,
+    /// Path of the settings file.
+    pub settings_path: String,
+    /// Calibration points already captured (mirrored picture coordinates 0..1).
+    pub cal_first: Option<Vec2>,
+    pub cal_second: Option<Vec2>,
+    /// Short status / hint about calibration or the hand area.
+    pub cal_hint: String,
 }
 
 impl Default for Snapshot {
@@ -63,15 +87,38 @@ impl Default for Snapshot {
             cursor: Vec2::default(),
             fist_progress: 0.0,
             frames: 0,
+            settings: Settings::default(),
+            test_mode: false,
+            speed_limited: false,
+            left_down: false,
+            right_down: false,
+            index_tip: None,
+            last_action: String::new(),
+            screen: ScreenRect::default(),
+            settings_path: String::new(),
+            cal_first: None,
+            cal_second: None,
+            cal_hint: String::new(),
         }
     }
 }
 
 struct Shared {
     state: Mutex<Snapshot>,
+    /// New settings from the GUI. The worker applies them and writes the file.
+    settings: Mutex<Option<Settings>>,
     stop: AtomicBool,
     toggle: AtomicBool,
     finished: AtomicBool,
+    /// Calibration in progress: gestures pause and the pointer is frozen.
+    calibrating: AtomicBool,
+    /// Ask the worker to save the current index fingertip as a calibration point.
+    capture_cal: AtomicBool,
+    /// Ask the worker to put the hand area back to the default values.
+    reset_region: AtomicBool,
+    cal_first: Mutex<Option<Vec2>>,
+    cal_second: Mutex<Option<Vec2>>,
+    cal_hint: Mutex<String>,
 }
 
 pub struct LiveHandle {
@@ -93,6 +140,36 @@ impl LiveHandle {
         self.shared.finished.load(Ordering::SeqCst)
     }
 
+    /// The GUI changed a setting. The worker applies it and saves it to the file.
+    pub fn update_settings(&self, s: Settings) {
+        *self.shared.settings.lock().unwrap() = Some(s);
+    }
+
+    /// Enter or leave calibration mode.
+    pub fn set_calibrating(&self, on: bool) {
+        if on {
+            *self.shared.cal_first.lock().unwrap() = None;
+            *self.shared.cal_second.lock().unwrap() = None;
+            *self.shared.cal_hint.lock().unwrap() =
+                "Show your index finger, then click 'Set point 1'.".into();
+        } else {
+            *self.shared.cal_first.lock().unwrap() = None;
+            *self.shared.cal_second.lock().unwrap() = None;
+            *self.shared.cal_hint.lock().unwrap() = "Calibration cancelled.".into();
+        }
+        self.shared.calibrating.store(on, Ordering::SeqCst);
+    }
+
+    /// Save the current index fingertip as the next calibration point.
+    pub fn capture_cal_point(&self) {
+        self.shared.capture_cal.store(true, Ordering::SeqCst);
+    }
+
+    /// Put the hand area back to the default middle area.
+    pub fn reset_region(&self) {
+        self.shared.reset_region.store(true, Ordering::SeqCst);
+    }
+
     /// Stop the worker and wait up to `timeout_ms` for it to release buttons and exit.
     pub fn stop_and_wait(&mut self, timeout_ms: u64) {
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -110,11 +187,27 @@ impl LiveHandle {
 
 /// Start the worker thread. It loads the AI models and opens the camera by itself.
 pub fn spawn(models: PathBuf, camera_index: usize, console: bool) -> LiveHandle {
+    let path = settings::settings_file();
+    let mut saved = Settings::load(&path);
+    saved.test_mode = false;
+    if console {
+        saved.test_mode = false;
+    }
+    let mut snap = Snapshot { camera_index, stage: "Starting...".into(), ..Snapshot::default() };
+    snap.settings = saved;
+    snap.settings_path = path.display().to_string();
     let shared = Arc::new(Shared {
-        state: Mutex::new(Snapshot { camera_index, stage: "Starting...".into(), ..Snapshot::default() }),
+        state: Mutex::new(snap),
+        settings: Mutex::new(None),
         stop: AtomicBool::new(false),
         toggle: AtomicBool::new(false),
         finished: AtomicBool::new(false),
+        calibrating: AtomicBool::new(false),
+        capture_cal: AtomicBool::new(false),
+        reset_region: AtomicBool::new(false),
+        cal_first: Mutex::new(None),
+        cal_second: Mutex::new(None),
+        cal_hint: Mutex::new(String::new()),
     });
     let sh = shared.clone();
     let join = std::thread::spawn(move || run_worker(sh, models, camera_index, console));
@@ -149,16 +242,16 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     .map_err(|e| format!("Cannot load hand models from {}: {e}", models.display()))?;
     let classifier = GestureClassifier::load(&models.join("gesture_mlp.onnx"))
         .map_err(|e| format!("Cannot load gesture model: {e}"))?;
-    let ai_smoother = AiSmoother::load(&models.join("smoother.onnx")).ok();
-    let mut one_euro = OneEuroFilter::new(1.0, 80.0, 1.0);
 
     set_stage(shared, &format!("Opening camera #{camera_index}..."));
     let mut camera = Camera::open(camera_index).map_err(|e| format!("Camera error: {e}"))?;
+    let screen = win7::virtual_desktop();
     {
         let mut s = shared.state.lock().unwrap();
         s.camera_index = camera_index;
         s.width = camera.width();
         s.height = camera.height();
+        s.screen = screen;
     }
     if console {
         println!("mausely (Win7/Rust) — camera #{} {}x{}", camera_index, camera.width(), camera.height());
@@ -168,37 +261,98 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     }
     set_stage(shared, "Running");
 
+    let path = settings::settings_file();
+    let mut cur = Settings::load(&path);
+    cur.test_mode = false;
+    cur.sanitize();
+    let dbl_us = win7::double_click_us();
+
     let mut engine = GestureEngine::new();
-    let mut cfg = GestureConfig::default();
-    cfg.double_click_us = win7::double_click_us();
-    engine.set_config(cfg);
-    let mapper = CursorMapper::new(ActiveRegion::default(), true, win7::virtual_desktop());
-    let mut smoother = ai_smoother;
+    engine.set_config(cur.gesture_config(dbl_us));
+    let mut smooth = OneEuroFilter::new(1.0, 0.08, 1.0);
+    let (mc, bt) = cur.smooth_params();
+    smooth.set_params(mc, bt);
+    let mut mapper = CursorMapper::new(cur.region, true, screen);
     let mut times = TrackerTimes::default();
     let control_points = [0usize, 5, 9, 13, 17];
     let mut last_status = std::time::Instant::now();
     let mut fps = 30.0f64;
     let mut prev_us = 0i64;
+    let mut last_t = 0i64;
     let mut frames = 0u64;
     let mut hotkey_was_down = false;
     let mut last_err: Option<String> = None;
+    let mut cursor = Vec2::new(screen.width as f32 * 0.5, screen.height as f32 * 0.5);
+    let mut had_hand = false;
+    let mut speed_limited: bool;
+    let mut test_mode = false;
+    let mut calibrating = false;
+    let mut last_action = String::from("none yet");
 
     while !shared.stop.load(Ordering::SeqCst) {
-        // Button in the GUI: same effect as Ctrl+Alt+M.
+        // New settings from the GUI.
+        if let Some(mut ns) = shared.settings.lock().unwrap().take() {
+            let want_test = ns.test_mode;
+            ns.test_mode = false;
+            // The hand area is owned by the worker (calibration), never by a GUI copy.
+            ns.region = cur.region;
+            ns.sanitize();
+            let _ = ns.save(&path);
+            cur = ns;
+            engine.set_config(cur.gesture_config(dbl_us));
+            let (c, b) = cur.smooth_params();
+            smooth.set_params(c, b);
+            mapper = CursorMapper::new(cur.region, true, screen);
+            if want_test != test_mode {
+                // Stop the gesture engine and release every real button.
+                let was_real = !test_mode;
+                let mut rel: Vec<MouseAction> = Vec::new();
+                engine.set_enabled(false, &mut rel);
+                if was_real {
+                    win7::inject(&rel);
+                    win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
+                }
+                test_mode = want_test;
+                last_action = if test_mode { "test mode ON".into() } else { "test mode OFF".into() };
+            }
+        }
+        // Put the hand area back to the default middle area.
+        if shared.reset_region.swap(false, Ordering::SeqCst) {
+            cur.region = ActiveRegion::default();
+            let _ = cur.save(&path);
+            mapper = CursorMapper::new(cur.region, true, screen);
+            if let Ok(mut h) = shared.cal_hint.lock() {
+                *h = "Hand area reset to the default middle area.".into();
+            }
+        }
+        // Enter or leave calibration mode. Gestures pause and the pointer waits.
+        let want_cal = shared.calibrating.load(Ordering::SeqCst);
+        if want_cal != calibrating {
+            calibrating = want_cal;
+            if calibrating {
+                if test_mode {
+                    // Calibration is shown on the camera picture, not on the fake screen.
+                    test_mode = false;
+                }
+                let mut rel: Vec<MouseAction> = Vec::new();
+                engine.set_enabled(false, &mut rel);
+                win7::inject(&rel);
+                win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
+            }
+        }
+        // Toggle the button in the GUI: same effect as Ctrl+Alt+M.
         if shared.toggle.swap(false, Ordering::SeqCst) {
             let mut a: Vec<MouseAction> = Vec::new();
             engine.set_enabled(!engine.enabled(), &mut a);
-            win7::inject(&a);
+            if !test_mode {
+                win7::inject(&a);
+            }
             if console {
                 println!(
-                    "\n[{}] control {}{}",
+                    "\n[{}] control {}",
                     if engine.enabled() { "ON" } else { "OFF" },
-                    if engine.enabled() { " — move your hand" } else { " — paused" },
-                    ""
+                    if engine.enabled() { " — move your hand" } else { " — paused" }
                 );
-            }
-            if let Ok(mut s) = shared.state.lock() {
-                s.control_on = engine.enabled();
             }
         }
         if console && win7::escape_pressed() {
@@ -220,40 +374,145 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 fps = 0.9 * fps + 0.1 * (1.0 / dt);
             }
         }
+        let dt_s = if last_t > 0 && now_us > last_t {
+            ((now_us - last_t) as f32 * 1e-6).clamp(0.004, 0.25)
+        } else {
+            1.0 / 30.0
+        };
+        last_t = now_us;
         prev_us = now_us;
 
+        let fw = frame.width.max(1) as f32;
+        let fh = frame.height.max(1) as f32;
         let hand = tracker.process(&frame, &mut times);
         let mut probs = [1.0f32, 0.0, 0.0, 0.0, 0.0];
-        let mut cursor = Vec2::default();
         let mut hand_valid = false;
         let mut landmarks: Option<Landmarks> = None;
+        let mut index_tip: Option<Vec2> = None;
+        let mut raw_target: Option<Vec2> = None;
+
         if let Some(lm) = &hand.lm {
             if hand.valid {
                 hand_valid = true;
                 landmarks = Some(lm.image);
                 probs = classifier.classify(&compute_features(&lm.world));
-                let mut c = Vec2::default();
-                for &i in &control_points {
-                    c = c + Vec2::new(lm.image[i].x, lm.image[i].y);
-                }
-                let h = frame.height as f32;
-                let raw = Vec2::new(c.x / 5.0 / h, c.y / 5.0 / h);
-                let smooth = match &mut smoother {
-                    Some(s) => s.filter(raw, fps, 0.5),
-                    None => one_euro.filter(raw, 1.0 / fps.max(1.0)),
-                };
-                let aspect = h / frame.width as f32;
-                cursor = mapper.to_screen(Vec2::new(smooth.x * aspect, smooth.y));
+                let tip = lm.image[8];
+                let tx = (tip.x / fw).clamp(0.0, 1.0);
+                let ty = (tip.y / fh).clamp(0.0, 1.0);
+                index_tip = Some(Vec2::new(1.0 - tx, ty)); // mirrored picture coords
+                raw_target = Some(match cur.pointer {
+                    PointerMode::IndexTip => Vec2::new(tx, ty),
+                    PointerMode::Palm => {
+                        let mut c = Vec2::default();
+                        for &i in &control_points {
+                            c = c + Vec2::new(lm.image[i].x, lm.image[i].y);
+                        }
+                        Vec2::new((c.x / 5.0 / fw).clamp(0.0, 1.0), (c.y / 5.0 / fh).clamp(0.0, 1.0))
+                    }
+                });
             }
-        } else {
-            if let Some(s) = &mut smoother {
-                s.reset();
-            }
-            one_euro.reset();
         }
 
-        let eo = engine.update(&EngineInput { time_us: now_us, hand_present: hand_valid, probs, cursor });
-        if !eo.actions.is_empty() {
+        if !calibrating {
+            speed_limited = false;
+            if let Some(raw) = raw_target {
+                let target = mapper.to_screen(raw);
+                if !had_hand {
+                    smooth.reset();
+                    let _ = smooth.filter(target, dt_s as f64);
+                }
+                let filtered = smooth.filter(target, dt_s as f64);
+                let next = cur.step_cursor(cursor, filtered, dt_s);
+                let want = (target - cursor).len();
+                speed_limited = want > 4.0 && (next - cursor).len() < want * 0.75;
+                cursor = next;
+            } else {
+                smooth.reset();
+            }
+        } else {
+            smooth.reset();
+            speed_limited = false;
+        }
+        had_hand = hand_valid;
+
+        // Calibration: save the index fingertip as point 1 or point 2.
+        if calibrating && shared.capture_cal.swap(false, Ordering::SeqCst) {
+            match index_tip {
+                None => {
+                    if let Ok(mut h) = shared.cal_hint.lock() {
+                        *h = "No hand seen. Show your index finger, then click again.".into();
+                    }
+                }
+                Some(tip) => {
+                    let first = *shared.cal_first.lock().unwrap();
+                    if first.is_none() {
+                        *shared.cal_first.lock().unwrap() = Some(tip);
+                        if let Ok(mut h) = shared.cal_hint.lock() {
+                            *h = "Point 1 saved. Move your finger to the opposite corner of your area, then click 'Set point 2'.".into();
+                        }
+                    } else if let Some(a) = first {
+                        let x0 = a.x.min(tip.x);
+                        let y0 = a.y.min(tip.y);
+                        let x1 = a.x.max(tip.x);
+                        let y1 = a.y.max(tip.y);
+                        if x1 - x0 < 0.10 || y1 - y0 < 0.10 {
+                            // Too small: ask for both points again.
+                            *shared.cal_first.lock().unwrap() = None;
+                            *shared.cal_second.lock().unwrap() = None;
+                            if let Ok(mut h) = shared.cal_hint.lock() {
+                                *h = "Area too small. Move your finger further away and click 'Set point 1' again.".into();
+                            }
+                        } else {
+                            *shared.cal_second.lock().unwrap() = Some(tip);
+                            cur.region = ActiveRegion { x0, y0, x1, y1 };
+                            cur.sanitize();
+                            let _ = cur.save(&path);
+                            mapper = CursorMapper::new(cur.region, true, screen);
+                            calibrating = false;
+                            shared.calibrating.store(false, Ordering::SeqCst);
+                            if let Ok(mut h) = shared.cal_hint.lock() {
+                                *h = "Hand area saved. Use 'Calibrate area' again any time.".into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let eo = engine.update(&EngineInput {
+            time_us: now_us,
+            hand_present: hand_valid && !calibrating,
+            probs,
+            cursor,
+        });
+        if test_mode {
+            // Only describe the actions; the real mouse is not touched.
+            for a in &eo.actions {
+                match a.kind {
+                    MouseActionType::Move => {}
+                    MouseActionType::LeftDown => {
+                        last_action = "LEFT CLICK (hold = drag)".into();
+                    }
+                    MouseActionType::LeftUp => {
+                        if !last_action.starts_with("LEFT") {
+                            last_action = "LEFT release".into();
+                        }
+                    }
+                    MouseActionType::RightDown => last_action = "RIGHT CLICK".into(),
+                    MouseActionType::RightUp => {
+                        if !last_action.starts_with("RIGHT") {
+                            last_action = "RIGHT release".into();
+                        }
+                    }
+                    MouseActionType::Wheel => {
+                        last_action = if a.amount > 0 { "SCROLL UP".into() } else { "SCROLL DOWN".into() };
+                    }
+                    MouseActionType::HWheel => {
+                        last_action = if a.amount > 0 { "SCROLL RIGHT".into() } else { "SCROLL LEFT".into() };
+                    }
+                }
+            }
+        } else if !eo.actions.is_empty() {
             win7::inject(&eo.actions);
         }
 
@@ -262,7 +521,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         if down && !hotkey_was_down {
             let mut a: Vec<MouseAction> = Vec::new();
             engine.set_enabled(!engine.enabled(), &mut a);
-            win7::inject(&a);
+            if !test_mode {
+                win7::inject(&a);
+            }
             if console {
                 println!(
                     "\n[{}] control {}",
@@ -291,6 +552,22 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.cursor = cursor;
             s.fist_progress = eo.fist_progress;
             s.frames = frames;
+            s.settings = cur.clone();
+            s.settings.test_mode = test_mode;
+            s.settings.calibrating = calibrating;
+            s.test_mode = test_mode;
+            s.speed_limited = speed_limited;
+            s.left_down = engine.left_down();
+            s.right_down = engine.right_down();
+            s.index_tip = index_tip;
+            s.last_action = last_action.clone();
+            s.screen = screen;
+            s.width = frame.width;
+            s.height = frame.height;
+            s.settings_path = path.display().to_string();
+            s.cal_first = *shared.cal_first.lock().unwrap();
+            s.cal_second = *shared.cal_second.lock().unwrap();
+            s.cal_hint = shared.cal_hint.lock().unwrap().clone();
         }
 
         if console && last_status.elapsed().as_secs_f64() >= 2.0 {
@@ -321,9 +598,11 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     // Never leave a button pressed.
     let mut release: Vec<MouseAction> = Vec::new();
     engine.set_enabled(false, &mut release);
-    win7::inject(&release);
-    win7::inject(&[MouseAction::simple(MouseActionType::LeftUp)]);
-    win7::inject(&[MouseAction::simple(MouseActionType::RightUp)]);
+    if !test_mode {
+        win7::inject(&release);
+        win7::inject(&[MouseAction::simple(MouseActionType::LeftUp)]);
+        win7::inject(&[MouseAction::simple(MouseActionType::RightUp)]);
+    }
     if console {
         println!("\nBye. {} frames processed.", frames);
     }

@@ -7,6 +7,8 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+use mausely_core::geometry::Vec2;
+use mausely_core::settings::PointerMode;
 use crate::live::{self, LiveHandle, Snapshot, POSE_NAMES};
 
 type HWND = *mut c_void;
@@ -186,6 +188,7 @@ extern "system" {
     fn MoveToEx(hdc: HDC, x: i32, y: i32, old: *mut c_void) -> i32;
     fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
     fn GetStockObject(index: i32) -> HGDIOBJ;
+    fn Polygon(hdc: HDC, points: *const POINT, count: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -202,6 +205,7 @@ const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 const BS_PUSHBUTTON: u32 = 0;
@@ -222,6 +226,16 @@ const VK_ESCAPE: i32 = 0x1B;
 
 const ID_TOGGLE: usize = 1;
 const ID_EXIT: usize = 2;
+const ID_POINTER: usize = 3;
+const ID_STAB_MINUS: usize = 4;
+const ID_STAB_PLUS: usize = 5;
+const ID_SPEED_MINUS: usize = 6;
+const ID_SPEED_PLUS: usize = 7;
+const ID_DEAD_MINUS: usize = 8;
+const ID_DEAD_PLUS: usize = 9;
+const ID_CAL: usize = 10;
+const ID_RESET: usize = 11;
+const ID_TEST: usize = 12;
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -229,6 +243,7 @@ const IDC_ARROW: usize = 32512;
 
 const DT_LEFT: u32 = 0x0000;
 const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
 const DT_VCENTER: u32 = 0x0004;
 const DT_WORDBREAK: u32 = 0x0010;
 const DT_SINGLELINE: u32 = 0x0020;
@@ -247,7 +262,7 @@ const FW_BOLD: i32 = 700;
 
 // Layout (client area).
 const WIN_W: i32 = 1004;
-const WIN_H: i32 = 628;
+const WIN_H: i32 = 780;
 const VID_X: i32 = 14;
 const VID_Y: i32 = 14;
 const VID_W: i32 = 640;
@@ -255,11 +270,18 @@ const VID_H: i32 = 480;
 const PANEL_L: i32 = 662;
 const PANEL_T: i32 = 8;
 const PANEL_R: i32 = 996;
-const PANEL_B: i32 = 620;
+const PANEL_B: i32 = 772;
 const PX: i32 = 674;
 const PW: i32 = 310;
-const BTN_Y: i32 = 562;
+const BTN_Y: i32 = 724;
 const BTN_H: i32 = 36;
+// Settings rows in the right panel.
+const ROW_Y: i32 = 486;
+const ROW_H: i32 = 28;
+const ROW_BTN_H: i32 = 24;
+const BTN_FULL_W: i32 = 310;
+const BTN_HALF_W: i32 = 176;
+const BTN_SMALL_W: i32 = 36;
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
@@ -303,11 +325,22 @@ struct Fonts {
 struct GuiState {
     handle: LiveHandle,
     btn_toggle: HWND,
+    btn_pointer: HWND,
+    btn_cal: HWND,
+    btn_reset: HWND,
+    btn_test: HWND,
     fonts: Fonts,
     flip: Vec<u8>,
-    last_control: Option<bool>,
     last_esc: bool,
+    /// Last button captions we set (to avoid useless SetWindowTextW calls).
+    last_labels: [String; 5],
 }
+
+const LBL_TOGGLE: usize = 0;
+const LBL_POINTER: usize = 1;
+const LBL_CAL: usize = 2;
+const LBL_RESET: usize = 3;
+const LBL_TEST: usize = 4;
 
 static STATE: AtomicPtr<GuiState> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -402,7 +435,11 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
 
     let snap = st.handle.snapshot();
     draw_panel(mem, st, &snap);
-    draw_video(mem, st, &snap);
+    if snap.test_mode {
+        draw_test_screen(mem, st, &snap);
+    } else {
+        draw_video(mem, st, &snap);
+    }
     draw_bars(mem, st, &snap);
 
     BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -493,8 +530,46 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
                 }
             }
 
+            // Active hand area: green while calibrating, faint outline otherwise.
+            let region = snap.settings.region;
+            let cal = snap.settings.calibrating;
+            let rx0 = dx + (dw as f32 * region.x0).round() as i32;
+            let ry0 = dy + (dh as f32 * region.y0).round() as i32;
+            let rx1 = dx + (dw as f32 * region.x1).round() as i32;
+            let ry1 = dy + (dh as f32 * region.y1).round() as i32;
+            outline_round(hdc, rx0, ry0, rx1, ry1, 0, if cal { C_GREEN } else { rgb(70, 92, 118) });
+            if cal {
+                let dot_xy = |p: Vec2| -> (i32, i32) {
+                    (dx + (dw as f32 * p.x).round() as i32, dy + (dh as f32 * p.y).round() as i32)
+                };
+                for (pt, col) in [(snap.cal_first, C_DOT), (snap.cal_second, C_GREEN)] {
+                    if let Some(p) = pt {
+                        let (x, y) = dot_xy(p);
+                        fill_round(hdc, x - 7, y - 7, x + 7, y + 7, 14, col);
+                        outline_round(hdc, x - 9, y - 9, x + 9, y + 9, 18, rgb(10, 14, 18));
+                    }
+                }
+                if let Some(t) = snap.index_tip {
+                    let (x, y) = dot_xy(t);
+                    fill_round(hdc, x - 5, y - 5, x + 5, y + 5, 10, C_ACCENT);
+                    outline_round(hdc, x - 7, y - 7, x + 7, y + 7, 14, C_TEXT);
+                }
+                let banner = if snap.cal_first.is_none() {
+                    "CALIBRATION 1/2: put your index finger at one corner of your working area"
+                } else {
+                    "CALIBRATION 2/2: move your index finger to the opposite corner"
+                };
+                let rc = RECT { left: dx + 12, top: dy + dh - 54, right: dx + dw - 12, bottom: dy + dh - 12 };
+                fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, rgb(18, 50, 32));
+                draw_text_rect(
+                    hdc, st.fonts.small,
+                    RECT { left: rc.left + 10, top: rc.top + 4, right: rc.right - 10, bottom: rc.bottom - 4 },
+                    banner, C_TEXT, DT_CENTER | DT_WORDBREAK | DT_VCENTER,
+                );
+            }
+
             // Hint when no hand is visible.
-            if !snap.hand_valid && snap.error.is_none() {
+            if !snap.hand_valid && snap.error.is_none() && !cal {
                 let msg = "Show your hand to the camera";
                 let rc = RECT { left: dx + 20, top: dy + dh - 46, right: dx + dw - 20, bottom: dy + dh - 14 };
                 fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, C_PANEL);
@@ -526,6 +601,122 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
     }
 
     outline_round(hdc, VID_X - 1, VID_Y - 1, VID_X + VID_W + 1, VID_Y + VID_H + 1, 4, C_PANEL2);
+}
+
+/// Fake desktop for test mode. The real mouse is NOT touched: a drawn pointer,
+/// button rings and the last action show what the hand would do.
+unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
+    let l = VID_X;
+    let t = VID_Y;
+    let r = VID_X + VID_W;
+    let b = VID_Y + VID_H;
+    fill_rect(hdc, l, t, r, b, rgb(22, 28, 36));
+
+    // Fake "desktop" rectangle inside the area.
+    let dl = l + 16;
+    let dt = t + 46;
+    let dr = r - 16;
+    let db = b - 50;
+
+    // Grid lines.
+    let pen = CreatePen(PS_SOLID, 1, rgb(38, 48, 60));
+    let old_pen = SelectObject(hdc, pen);
+    let mut gx = dl + 40;
+    while gx < dr {
+        MoveToEx(hdc, gx, dt, std::ptr::null_mut());
+        LineTo(hdc, gx, db);
+        gx += 40;
+    }
+    let mut gy = dt + 40;
+    while gy < db {
+        MoveToEx(hdc, dl, gy, std::ptr::null_mut());
+        LineTo(hdc, dr, gy);
+        gy += 40;
+    }
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+    outline_round(hdc, dl, dt, dr, db, 0, rgb(80, 100, 124));
+    draw_text_rect(
+        hdc, st.fonts.tiny,
+        RECT { left: dr - 110, top: dt + 4, right: dr - 6, bottom: dt + 18 },
+        "fake screen", rgb(110, 130, 150), DT_RIGHT | DT_SINGLELINE,
+    );
+
+    // Map the pointer from screen pixels into the fake desktop.
+    let sc = snap.screen;
+    let sw = (sc.width.max(2) - 1) as f32;
+    let sh = (sc.height.max(2) - 1) as f32;
+    let u = ((snap.cursor.x - sc.left as f32) / sw).clamp(0.0, 1.0);
+    let v = ((snap.cursor.y - sc.top as f32) / sh).clamp(0.0, 1.0);
+    let cx = dl + 12 + (u * (dr - dl - 24) as f32).round() as i32;
+    let cy = dt + 12 + (v * (db - dt - 24) as f32).round() as i32;
+
+    // Rings for a held button.
+    let null_br = GetStockObject(NULL_BRUSH);
+    for (down, color) in [(snap.left_down, C_ACCENT), (snap.right_down, C_RED)] {
+        if down {
+            let pen = CreatePen(PS_SOLID, 3, color);
+            let ob = SelectObject(hdc, null_br);
+            let op = SelectObject(hdc, pen);
+            Ellipse(hdc, cx - 20, cy - 20, cx + 20, cy + 20);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(pen);
+        }
+    }
+
+    // Drawn pointer (arrow).
+    let raw: [(i32, i32); 7] = [(0, 0), (0, 22), (5, 17), (9, 26), (13, 23), (9, 14), (16, 14)];
+    let pts: [POINT; 7] = [
+        POINT { x: cx + raw[0].0, y: cy + raw[0].1 },
+        POINT { x: cx + raw[1].0, y: cy + raw[1].1 },
+        POINT { x: cx + raw[2].0, y: cy + raw[2].1 },
+        POINT { x: cx + raw[3].0, y: cy + raw[3].1 },
+        POINT { x: cx + raw[4].0, y: cy + raw[4].1 },
+        POINT { x: cx + raw[5].0, y: cy + raw[5].1 },
+        POINT { x: cx + raw[6].0, y: cy + raw[6].1 },
+    ];
+    let br = CreateSolidBrush(C_TEXT);
+    let pen = CreatePen(PS_SOLID, 1, rgb(10, 14, 18));
+    let ob = SelectObject(hdc, br);
+    let op = SelectObject(hdc, pen);
+    Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    // Header.
+    draw_text(hdc, st.fonts.body_bold, l + 12, t + 8, "TEST MODE - FAKE MOUSE (real mouse is not touched)", C_AMBER);
+    draw_text(
+        hdc, st.fonts.tiny, l + 12, t + 28,
+        &format!("Fake screen {}x{}   Pointer: ({:.0}, {:.0})", sc.width, sc.height, snap.cursor.x, snap.cursor.y),
+        C_MUTED,
+    );
+
+    // Center hint while control is OFF.
+    if !snap.control_on && !snap.settings.calibrating {
+        let msg = "Control is OFF. Hold a FIST for 1 s, or click 'Turn control ON'.";
+        let rc = RECT { left: dl + 20, top: dt + (db - dt) / 2 - 18, right: dr - 20, bottom: dt + (db - dt) / 2 + 18 };
+        draw_text_rect(hdc, st.fonts.small, rc, msg, C_MUTED, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+
+    // Bottom strip: button states and last action.
+    let by = b - 36;
+    let bh = 24;
+    let left_col = if snap.left_down { C_ACCENT } else { C_PANEL2 };
+    let right_col = if snap.right_down { C_RED } else { C_PANEL2 };
+    fill_round(hdc, l + 12, by, l + 82, by + bh, 6, left_col);
+    draw_text_rect(hdc, st.fonts.tiny, RECT { left: l + 12, top: by, right: l + 82, bottom: by + bh }, "LEFT", C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    fill_round(hdc, l + 88, by, l + 158, by + bh, 6, right_col);
+    draw_text_rect(hdc, st.fonts.tiny, RECT { left: l + 88, top: by, right: l + 158, bottom: by + bh }, "RIGHT", C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    draw_text_rect(
+        hdc, st.fonts.small,
+        RECT { left: l + 170, top: by, right: r - 12, bottom: by + bh },
+        &format!("Action: {}", snap.last_action), C_TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+
+    outline_round(hdc, VID_X - 1, VID_Y - 1, VID_X + VID_W + 1, VID_Y + VID_H + 1, 4, C_AMBER);
 }
 
 unsafe fn draw_bars(hdc: HDC, st: &GuiState, snap: &Snapshot) {
@@ -561,9 +752,15 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     draw_text(hdc, st.fonts.title, PX, 14, "Mausely Win7", C_TEXT);
     draw_text(hdc, st.fonts.subtitle, PX + 1, 48, "Hand-gesture mouse  -  camera + AI on your PC", C_MUTED);
 
+    let calibrating = snap.settings.calibrating;
+
     // Control state box.
     let (box_color, box_text) = if snap.error.is_some() {
         (C_RED, "ERROR")
+    } else if calibrating {
+        (C_AMBER, "CALIBRATING - PAUSED")
+    } else if snap.test_mode {
+        if snap.control_on { (rgb(28, 120, 140), "TEST MODE: ON") } else { (rgb(55, 86, 98), "TEST MODE: OFF") }
     } else if snap.control_on {
         (C_GREEN, "CONTROL: ON")
     } else if snap.stage != "Running" && snap.stage != "Stopped" {
@@ -580,21 +777,11 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
 
     // Current gesture.
     draw_text(hdc, st.fonts.label, PX + 1, 124, "CURRENT GESTURE", C_MUTED);
-    let (gesture, gcolor) = if snap.error.is_some() {
-        ("ERROR".to_string(), C_RED)
-    } else if !snap.hand_valid {
-        ("No hand".to_string(), C_MUTED)
-    } else {
-        match snap.pose {
-            Some(p) => (POSE_NAMES[p as usize].to_string(), C_ACCENT),
-            None => ("-".to_string(), C_MUTED),
-        }
-    };
-    draw_text(hdc, st.fonts.gesture, PX, 140, &gesture, gcolor);
+    draw_text(hdc, st.fonts.gesture, PX, 140, &gesture_text(snap), gesture_color(snap));
 
     // Fist-hold progress bar (start / pause control).
     fill_round(hdc, PX, 172, PX + PW, 178, 3, C_BAR_BG);
-    let fp = if snap.hand_valid { snap.fist_progress.clamp(0.0, 1.0) } else { 0.0 };
+    let fp = if snap.hand_valid && !calibrating { snap.fist_progress.clamp(0.0, 1.0) } else { 0.0 };
     if fp > 0.01 {
         let w = (PW as f32 * fp).round() as i32;
         if w >= 6 {
@@ -605,15 +792,15 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     // Live info.
     let hand_line = if snap.hand_valid { "Hand: detected" } else { "Hand: not detected" };
     let hand_color = if snap.hand_valid { C_GREEN } else { C_MUTED };
-    draw_text(hdc, st.fonts.small, PX + 1, 188, hand_line, hand_color);
+    draw_text(hdc, st.fonts.small, PX + 1, 186, hand_line, hand_color);
     let pose_prob = if snap.hand_valid { snap.probs.iter().cloned().fold(0.0f32, f32::max) * 100.0 } else { 0.0 };
     draw_text(
-        hdc, st.fonts.small, PX + 1, 206,
+        hdc, st.fonts.small, PX + 1, 204,
         &format!("Speed: {:.1} fps    Gesture match: {:.0}%", snap.fps, pose_prob),
         C_TEXT,
     );
     draw_text(
-        hdc, st.fonts.small, PX + 1, 224,
+        hdc, st.fonts.small, PX + 1, 222,
         &format!("Track: {:.0} ms (palm {:.0} + hand {:.0})", snap.palm_ms + snap.lm_ms, snap.palm_ms, snap.lm_ms),
         C_TEXT,
     );
@@ -624,36 +811,83 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     } else {
         (snap.stage.clone(), C_AMBER)
     };
-    draw_text(hdc, st.fonts.small, PX + 1, 242, &cam_line, cam_color);
+    draw_text(hdc, st.fonts.small, PX + 1, 240, &cam_line, cam_color);
     draw_text(
-        hdc, st.fonts.small, PX + 1, 260,
-        &format!("Cursor target: ({:.0}, {:.0})", snap.cursor.x, snap.cursor.y),
+        hdc, st.fonts.small, PX + 1, 258,
+        &format!("Pointer target: ({:.0}, {:.0})", snap.cursor.x, snap.cursor.y),
         C_MUTED,
     );
 
-    fill_rect(hdc, PX, 286, PX + PW, 287, C_PANEL2);
+    fill_rect(hdc, PX, 278, PX + PW, 279, C_PANEL2);
 
     // Instructions.
-    draw_text(hdc, st.fonts.label, PX + 1, 296, "HOW TO START", C_ACCENT);
-    draw_text(hdc, st.fonts.small, PX + 1, 316, "Hold a FIST for 1 second to turn control ON.", C_TEXT);
-    draw_text(hdc, st.fonts.small, PX + 1, 334, "Open hand moves the cursor. Ctrl+Alt+M toggles.", C_TEXT);
-    draw_text(hdc, st.fonts.small, PX + 1, 352, "Green box = ON. Gray box = OFF (paused).", C_TEXT);
+    draw_text(hdc, st.fonts.label, PX + 1, 286, "HOW TO START", C_ACCENT);
+    draw_text(hdc, st.fonts.small, PX + 1, 304, "Hold a FIST for 1 second to turn control ON.", C_TEXT);
+    draw_text(hdc, st.fonts.small, PX + 1, 320, "Index finger moves cursor. Ctrl+Alt+M toggles.", C_TEXT);
+    draw_text(hdc, st.fonts.small, PX + 1, 336, "Green box = ON. Gray box = OFF (paused).", C_TEXT);
 
-    draw_text(hdc, st.fonts.label, PX + 1, 380, "GESTURES", C_ACCENT);
+    draw_text(hdc, st.fonts.label, PX + 1, 358, "GESTURES", C_ACCENT);
     let lines = [
-        "Open hand  -  move the cursor",
+        "Index fingertip  -  move the pointer",
         "Thumb + index pinch  -  left click / drag",
         "Thumb + middle pinch  -  right click",
         "V sign  -  scroll",
         "Fist (1 s)  -  pause / resume",
-        "ESC  -  close this window",
     ];
     for (i, line) in lines.iter().enumerate() {
-        let color = if i == 5 { C_MUTED } else { C_TEXT };
-        draw_text(hdc, st.fonts.small, PX + 1, 400 + i as i32 * 18, line, color);
+        draw_text(hdc, st.fonts.small, PX + 1, 376 + i as i32 * 16, line, C_TEXT);
     }
-    draw_text(hdc, st.fonts.tiny, PX + 1, 514, "Mirrored view. Active area: middle of the picture.", C_MUTED);
-    draw_text(hdc, st.fonts.tiny, PX + 1, 530, "You can also use the button below to toggle control.", C_MUTED);
+
+    fill_rect(hdc, PX, 460, PX + PW, 461, C_PANEL2);
+
+    // Settings. The buttons are child windows; the row texts are drawn here.
+    draw_text(hdc, st.fonts.label, PX + 1, 466, "SETTINGS", C_ACCENT);
+    let sx = &snap.settings;
+    draw_text(hdc, st.fonts.small, PX + 1, ROW_Y + ROW_H + 4, &format!("Stability:   {} / 10", sx.stability), C_TEXT);
+    draw_text(hdc, st.fonts.small, PX + 1, ROW_Y + 2 * ROW_H + 4, &format!("Speed limit: {} / 10", sx.speed), C_TEXT);
+    draw_text(hdc, st.fonts.small, PX + 1, ROW_Y + 3 * ROW_H + 4, &format!("Dead zone:   {} / 10", sx.deadzone), C_TEXT);
+
+    // Hint / calibration status and the settings file line.
+    let hint = if snap.cal_hint.is_empty() {
+        "Tip: 'Calibrate area' fits the hand area to your range of motion.".to_string()
+    } else {
+        snap.cal_hint.clone()
+    };
+    let hint_color = if calibrating { C_AMBER } else { C_MUTED };
+    draw_text_rect(
+        hdc, st.fonts.tiny,
+        RECT { left: PX + 1, top: 656, right: PX + PW, bottom: 694 },
+        &hint, hint_color, DT_LEFT | DT_WORDBREAK,
+    );
+    draw_text(hdc, st.fonts.tiny, PX + 1, 698, "Settings are saved in mausely.ini next to the EXE.", C_MUTED);
+}
+
+/// Gesture name shown in the panel.
+fn gesture_text(snap: &Snapshot) -> String {
+    if snap.error.is_some() {
+        "ERROR".to_string()
+    } else if snap.settings.calibrating {
+        "CALIBRATING".to_string()
+    } else if !snap.hand_valid {
+        "No hand".to_string()
+    } else {
+        match snap.pose {
+            Some(p) => POSE_NAMES[p as usize].to_string(),
+            None => "-".to_string(),
+        }
+    }
+}
+
+fn gesture_color(snap: &Snapshot) -> u32 {
+    if snap.error.is_some() {
+        C_RED
+    } else if snap.settings.calibrating {
+        C_AMBER
+    } else if !snap.hand_valid {
+        C_MUTED
+    } else {
+        C_ACCENT
+    }
 }
 
 // ------------------------------------------------------------------ window
@@ -689,11 +923,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
                 let snap = st.handle.snapshot();
-                if st.last_control != Some(snap.control_on) {
-                    st.last_control = Some(snap.control_on);
-                    let label = if snap.control_on { "Turn control OFF" } else { "Turn control ON" };
-                    let w = to_wide(label);
-                    SetWindowTextW(st.btn_toggle, w.as_ptr());
+                let labels = button_labels(&snap);
+                let btns = [st.btn_toggle, st.btn_pointer, st.btn_cal, st.btn_reset, st.btn_test];
+                for i in 0..5 {
+                    if st.last_labels[i] != labels[i] {
+                        st.last_labels[i] = labels[i].clone();
+                        let w = to_wide(&labels[i]);
+                        SetWindowTextW(btns[i], w.as_ptr());
+                    }
                 }
                 let fg = GetForegroundWindow() == hwnd;
                 let down = fg && (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0;
@@ -710,11 +947,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let id = wp & 0xFFFF;
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
-                if id == ID_TOGGLE {
-                    st.handle.request_toggle();
-                } else if id == ID_EXIT {
-                    DestroyWindow(hwnd);
-                }
+                handle_command(st, hwnd, id);
             }
             0
         }
@@ -740,6 +973,101 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+/// Captions for the buttons whose text changes: toggle, pointer, calibrate, reset, test.
+fn button_labels(snap: &Snapshot) -> [String; 5] {
+    let s = &snap.settings;
+    let mut out: [String; 5] = Default::default();
+    out[LBL_TOGGLE] = if snap.control_on { "Turn control OFF" } else { "Turn control ON" }.to_string();
+    out[LBL_POINTER] = match s.pointer {
+        PointerMode::IndexTip => "Pointer: INDEX FINGERTIP",
+        PointerMode::Palm => "Pointer: PALM CENTRE",
+    }
+    .to_string();
+    out[LBL_CAL] = if s.calibrating {
+        if snap.cal_first.is_none() { "Set point 1" } else { "Set point 2" }
+    } else {
+        "Calibrate area"
+    }
+    .to_string();
+    out[LBL_RESET] = if s.calibrating { "Cancel" } else { "Reset area" }.to_string();
+    out[LBL_TEST] = if snap.test_mode { "Test mode: ON (fake mouse)" } else { "Test mode: OFF (fake mouse)" }.to_string();
+    out
+}
+
+/// A settings button or mode button was clicked.
+unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
+    let snap = st.handle.snapshot();
+    let mut s = snap.settings.clone();
+    match id {
+        ID_TOGGLE => st.handle.request_toggle(),
+        ID_EXIT => {
+            DestroyWindow(hwnd);
+        }
+        ID_POINTER => {
+            s.pointer = match s.pointer {
+                PointerMode::IndexTip => PointerMode::Palm,
+                PointerMode::Palm => PointerMode::IndexTip,
+            };
+            st.handle.update_settings(s);
+        }
+        ID_STAB_MINUS | ID_STAB_PLUS => {
+            if id == ID_STAB_MINUS { s.stability = s.stability.saturating_sub(1).max(1); }
+            else { s.stability = (s.stability + 1).min(10); }
+            st.handle.update_settings(s);
+        }
+        ID_SPEED_MINUS | ID_SPEED_PLUS => {
+            if id == ID_SPEED_MINUS { s.speed = s.speed.saturating_sub(1).max(1); }
+            else { s.speed = (s.speed + 1).min(10); }
+            st.handle.update_settings(s);
+        }
+        ID_DEAD_MINUS | ID_DEAD_PLUS => {
+            if id == ID_DEAD_MINUS { s.deadzone = s.deadzone.saturating_sub(1); }
+            else { s.deadzone = (s.deadzone + 1).min(10); }
+            st.handle.update_settings(s);
+        }
+        ID_CAL => {
+            if snap.settings.calibrating {
+                st.handle.capture_cal_point();
+            } else {
+                // Calibration is drawn on the camera picture: leave test mode first.
+                s.test_mode = false;
+                s.calibrating = false;
+                st.handle.update_settings(s);
+                st.handle.set_calibrating(true);
+            }
+        }
+        ID_RESET => {
+            if snap.settings.calibrating {
+                st.handle.set_calibrating(false);
+            } else {
+                st.handle.reset_region();
+            }
+        }
+        ID_TEST => {
+            if snap.settings.calibrating {
+                st.handle.set_calibrating(false);
+            }
+            s.test_mode = !snap.test_mode;
+            st.handle.update_settings(s);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn make_button(
+    parent: HWND, class_name: &[u16], label: &str, id: usize,
+    x: i32, y: i32, w: i32, h: i32, hinst: HINSTANCE, font: HFONT,
+) -> HWND {
+    let text = to_wide(label);
+    let hwnd = CreateWindowExW(
+        0, class_name.as_ptr(), text.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        x, y, w, h, parent, id as usize as HMENU, hinst, std::ptr::null_mut(),
+    );
+    SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+    hwnd
+}
+
 /// Open the GUI window and run the message loop until the user closes it.
 pub fn run(models: &Path, camera_index: usize) {
     unsafe {
@@ -763,7 +1091,7 @@ pub fn run(models: &Path, camera_index: usize) {
         };
         RegisterClassExW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let mut rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
         AdjustWindowRect(&mut rc, style, 0);
         let ww = rc.right - rc.left;
@@ -787,28 +1115,36 @@ pub fn run(models: &Path, camera_index: usize) {
         }
 
         let button_class = to_wide("BUTTON");
-        let btn_toggle_label = to_wide("Turn control ON");
-        let btn_toggle = CreateWindowExW(
-            0, button_class.as_ptr(), btn_toggle_label.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            PX, BTN_Y, 206, BTN_H, hwnd, ID_TOGGLE as usize as HMENU, hinst, std::ptr::null_mut(),
-        );
-        let btn_exit_label = to_wide("Exit");
-        let _btn_exit = CreateWindowExW(
-            0, button_class.as_ptr(), btn_exit_label.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            PX + 218, BTN_Y, 92, BTN_H, hwnd, ID_EXIT as usize as HMENU, hinst, std::ptr::null_mut(),
-        );
-        SendMessageW(btn_toggle, WM_SETFONT, fonts.body_bold as usize, 1);
-        SendMessageW(_btn_exit, WM_SETFONT, fonts.body_bold as usize, 1);
+        let bc = &button_class;
+        let btn_toggle = make_button(hwnd, bc, "Turn control ON", ID_TOGGLE, PX, BTN_Y, 206, BTN_H, hinst, fonts.body_bold);
+        let _btn_exit = make_button(hwnd, bc, "Exit", ID_EXIT, PX + 218, BTN_Y, 92, BTN_H, hinst, fonts.body_bold);
+
+        // Settings rows.
+        let ry = |i: i32| ROW_Y + i * ROW_H;
+        let btn_pointer = make_button(hwnd, bc, "Pointer: INDEX FINGERTIP", ID_POINTER, PX, ry(0), BTN_FULL_W, ROW_BTN_H, hinst, fonts.small);
+        let bx_minus = PX + 234;
+        let bx_plus = PX + 274;
+        make_button(hwnd, bc, "-", ID_STAB_MINUS, bx_minus, ry(1), BTN_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold);
+        make_button(hwnd, bc, "+", ID_STAB_PLUS, bx_plus, ry(1), BTN_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold);
+        make_button(hwnd, bc, "-", ID_SPEED_MINUS, bx_minus, ry(2), BTN_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold);
+        make_button(hwnd, bc, "+", ID_SPEED_PLUS, bx_plus, ry(2), BTN_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold);
+        make_button(hwnd, bc, "-", ID_DEAD_MINUS, bx_minus, ry(3), BTN_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold);
+        make_button(hwnd, bc, "+", ID_DEAD_PLUS, bx_plus, ry(3), BTN_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold);
+        let btn_cal = make_button(hwnd, bc, "Calibrate area", ID_CAL, PX, ry(4), BTN_HALF_W, ROW_BTN_H, hinst, fonts.small);
+        let btn_reset = make_button(hwnd, bc, "Reset area", ID_RESET, PX + BTN_HALF_W + 4, ry(4), BTN_FULL_W - BTN_HALF_W - 4, ROW_BTN_H, hinst, fonts.small);
+        let btn_test = make_button(hwnd, bc, "Test mode: OFF (fake mouse)", ID_TEST, PX, ry(5), BTN_FULL_W, ROW_BTN_H, hinst, fonts.small);
 
         let mut state = Box::new(GuiState {
             handle,
             btn_toggle,
+            btn_pointer,
+            btn_cal,
+            btn_reset,
+            btn_test,
             fonts,
             flip: Vec::new(),
-            last_control: None,
             last_esc: false,
+            last_labels: Default::default(),
         });
         STATE.store(&mut *state as *mut GuiState, Ordering::SeqCst);
 

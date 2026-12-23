@@ -123,6 +123,10 @@ impl GestureEngine {
     pub fn counters(&self) -> &GestureCounters { &self.counters }
     pub fn frozen(&self) -> bool { self.frozen }
     pub fn cursor(&self) -> Vec2 { self.cursor_out }
+    /// True while the left button is held down by the gesture engine.
+    pub fn left_down(&self) -> bool { self.left_down }
+    /// True while the right button is held down by the gesture engine.
+    pub fn right_down(&self) -> bool { self.right_down }
 
     fn release_buttons(&mut self, out: &mut MouseActions) {
         if self.left_down { out.push(MouseAction::simple(MouseActionType::LeftUp)); }

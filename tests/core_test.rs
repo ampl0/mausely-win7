@@ -75,3 +75,47 @@ fn fist_hold_toggles_control() {
     e.set_enabled(false, &mut out);
     let _ = out;
 }
+
+#[test]
+fn settings_round_trip_and_clamp() {
+    use mausely_core::settings::{PointerMode, Settings};
+    let mut s = Settings::default();
+    s.pointer = PointerMode::Palm;
+    s.stability = 8;
+    s.speed = 4;
+    s.deadzone = 3;
+    s.region.x0 = 0.22;
+    s.region.y0 = 0.18;
+    s.region.x1 = 0.78;
+    s.region.y1 = 0.80;
+    let back = Settings::from_ini(&s.to_ini());
+    assert_eq!(back.pointer, PointerMode::Palm);
+    assert_eq!((back.stability, back.speed, back.deadzone), (8, 4, 3));
+    assert!((back.region.x0 - 0.22).abs() < 1e-3);
+    assert!((back.region.y1 - 0.80).abs() < 1e-3);
+
+    let wild = Settings::from_ini(
+        "stability=99\nspeed=0\ndeadzone=50\nregion_x0=0.8\nregion_x1=0.1\nregion_y0=0.9\nregion_y1=0.85\n",
+    );
+    assert!((1..=10).contains(&wild.stability));
+    assert!((1..=10).contains(&wild.speed));
+    assert_eq!(wild.deadzone, 10);
+    assert!(wild.region.x1 >= wild.region.x0 + 0.08 - 1e-6);
+    assert!(wild.region.y1 >= wild.region.y0 + 0.08 - 1e-6);
+}
+
+#[test]
+fn settings_step_cursor_limits_speed_and_deadzone() {
+    use mausely_core::geometry::Vec2;
+    use mausely_core::settings::Settings;
+    let s = Settings { speed: 1, deadzone: 0, ..Settings::default() };
+    assert!(s.max_speed_px_s() > 0.0);
+    let cur = Vec2::new(100.0, 100.0);
+    // A small move inside the dead zone is ignored.
+    let dz = Settings { deadzone: 5, ..Settings::default() };
+    assert_eq!(dz.step_cursor(cur, Vec2::new(105.0, 100.0), 0.1), cur);
+    // A huge jump is limited to max speed times time step.
+    let next = s.step_cursor(cur, Vec2::new(5000.0, 100.0), 0.1);
+    assert!((next.x - 100.0 - s.max_speed_px_s() * 0.1).abs() < 0.5);
+    assert!((next.y - 100.0).abs() < 1e-4);
+}
