@@ -275,7 +275,8 @@ fn main() {
             let idx: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             run_live(&models, idx);
         }
-        Some("-h") | Some("--help") | Some("help") | None => {
+        None => run_live(&models, 0),
+        Some("-h") | Some("--help") | Some("help") => {
             println!("mausely (win7) — rust hand-gesture mouse");
             println!("Usage:");
             println!("  mausely                     run the gesture mouse (camera #0)");
@@ -284,6 +285,7 @@ fn main() {
             println!("  mausely --camera-test [N]   grab one frame and print its info");
             println!("  mausely --image photo.jpg   test tracking + gestures on a photo");
             println!("  mausely --selftest | --benchmark [N]");
+            println!("  mausely --help              show this help");
         }
         Some(other) => { eprintln!("unknown option: {other} (try --help)"); std::process::exit(2); }
     }
