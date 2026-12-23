@@ -119,3 +119,56 @@ fn settings_step_cursor_limits_speed_and_deadzone() {
     assert!((next.x - 100.0 - s.max_speed_px_s() * 0.1).abs() < 0.5);
     assert!((next.y - 100.0).abs() < 1e-4);
 }
+
+#[test]
+fn settings_gesture_functions_round_trip() {
+    use mausely_core::gesture::Func;
+    use mausely_core::settings::Settings;
+    let mut s = Settings::default();
+    assert_eq!(s.funcs, [Func::Move, Func::LeftClick, Func::RightClick, Func::Scroll, Func::Toggle]);
+    s.funcs[4] = Func::Off;
+    s.funcs[0] = Func::LeftClick;
+    let back = Settings::from_ini(&s.to_ini());
+    assert_eq!(back.funcs, s.funcs);
+    // Unknown keys keep the default.
+    let odd = Settings::from_ini("func_fist=bogus\nfunc_open=scroll\n");
+    assert_eq!(odd.funcs[4], Func::Toggle);
+    assert_eq!(odd.funcs[0], Func::Scroll);
+    // The gesture config carries the assignment into the engine.
+    let cfg = back.gesture_config(500_000);
+    assert_eq!(cfg.funcs, back.funcs);
+}
+
+#[test]
+fn remapped_gesture_runs_assigned_function() {
+    use mausely_core::gesture::{Func, GestureConfig, GestureEngine, Pose};
+    use mausely_core::mouse::MouseActionType;
+    use mausely_core::settings::Settings;
+    let mut s = Settings::default();
+    // FIST becomes the left click, OPEN HAND is ignored.
+    s.funcs = [Func::Off, Func::LeftClick, Func::RightClick, Func::Scroll, Func::LeftClick];
+    let mut e = GestureEngine::new();
+    e.set_config(GestureConfig { funcs: s.funcs, ..s.gesture_config(500_000) });
+    let mut out = Vec::new();
+    e.set_enabled(true, &mut out);
+    let hand = |t, probs, x| mausely_core::gesture::EngineInput {
+        time_us: t, hand_present: true, probs, cursor: Vec2::new(x, 50.0),
+    };
+    // Open hand (mapped to Off): moves nothing.
+    for i in 0..4 {
+        let o = e.update(&hand(i * 40_000, [0.97, 0.01, 0.01, 0.005, 0.005], 100.0 + i as f32));
+        assert!(!o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown));
+        assert!(!o.actions.iter().any(|a| a.kind == MouseActionType::Move));
+    }
+    assert_eq!(e.pose(), Some(Pose::Move));
+    assert_eq!(e.func(), Some(Func::Off));
+    // Fist now clicks instead of pausing.
+    let mut clicked = false;
+    for i in 0..4 {
+        let o = e.update(&hand(160_000 + i * 40_000, [0.01, 0.01, 0.01, 0.01, 0.96], 100.0));
+        clicked |= o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown);
+    }
+    assert!(clicked, "fist did not left-click");
+    assert_eq!(e.func(), Some(Func::LeftClick));
+    assert!(e.enabled(), "a click gesture must not toggle control");
+}

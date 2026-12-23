@@ -29,28 +29,34 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
    mausely-x86_64-win7.exe
    ```
    A window opens (native Win32/GDI, no extra DLL):
+   - the window is resizable and scrolls when the screen is small (mouse
+     wheel or the scroll bar), and it opens at a size that fits the desktop;
    - left: live camera view with the hand skeleton drawn on it and an outline
      of the active hand area (in test mode: a fake desktop with a drawn
-     mouse pointer - see "Settings, calibration and test mode" below);
-   - below: confidence bars for the 5 gestures;
-   - right: control state (green = ON, gray = OFF), current gesture,
-     fps / timing, the instructions, and the settings buttons;
-   - buttons: "Turn control ON/OFF", "Exit" and the settings rows.
+     circle - see "Settings, calibration and test mode" below);
+   - below the video: confidence bars for the 5 gestures and a "Pause video"
+     button that freezes the camera and the preview;
+   - right: a big clickable status box (green = ON, gray = OFF, amber =
+     paused / calibrating), the current gesture and the function it runs,
+     fps / timing, the settings buttons, the gesture-to-function list and
+     "Exit";
 
-   It starts **paused**. Hold a fist for ~1 second (the green bar under
-   "CURRENT GESTURE" fills) to turn control ON. `Ctrl+Alt+M` or the button
-   toggles control. `ESC` (window in front) or the close button quits.
+   It starts **paused**. Click the big status box (or press `Ctrl+Alt+M`, or
+   hold the pause/resume gesture for ~1 second while the bar fills) to turn
+   control ON. Click it again to stop. `ESC` (window in front) or the close
+   button quits.
    When started from a command prompt, the console stays; when started by
    double-click, the black console window is hidden automatically.
 
-| Gesture | Action |
+Default gesture → function assignment (every row can be changed in the window):
+
+| Model gesture | Default function |
 |---|---|
-| Index fingertip | Move the cursor (default pointer mode) |
-| Open hand | Move the cursor (palm mode) |
-| Thumb + index pinch | Left click; keep pinching and move to drag |
-| Thumb + middle pinch | Right click |
-| V sign | Scroll |
-| Fist held ~1 s | Pause / resume control |
+| OPEN HAND | Move pointer (index fingertip, or palm centre if selected) |
+| PINCH INDEX | Left click; keep pinching and move to drag |
+| PINCH MIDDLE | Right click |
+| SCROLL | Scroll wheel |
+| FIST held ~1 s | Pause / resume control |
 
 Other commands:
 ```
@@ -70,17 +76,21 @@ saved in `mausely.ini` next to the EXE and load again on the next start.
 
 | Control | Effect |
 |---|---|
+| Big status box (green / gray / amber) | Click to start or stop control. When the video is paused, click to resume it. |
 | Pointer: INDEX FINGERTIP / PALM CENTRE | What moves the cursor: the tip of the index finger, or the middle of the palm. |
-| Stability - / + (1..10) | More = smoother and slower pointer. Less = quicker and less smooth. |
+| Stability - / + (1..10) | More = smoother and slower switching between gestures. Less = quicker and more eager. |
 | Speed limit - / + (1..10) | Fastest cursor move per second. Stops the pointer from jumping across the screen. |
 | Dead zone - / + (0..10) | Ignore small hand moves (2 screen pixels per step). |
 | Calibrate area | Two points: point the index finger at one corner of your working area, click "Set point 1"; move to the opposite corner, click "Set point 2". The area is saved. |
 | Reset area | Back to the default middle area of the picture. |
-| Test mode: ON (fake mouse) | The left side shows a fake screen with a drawn mouse pointer, LEFT / RIGHT button state and the last action. The real mouse is NOT moved. |
+| Pause video (freeze) | Stops the camera and the preview, turns control off and releases every mouse button. Click again to resume. |
+| Test mode: ON (fake mouse circle) | The real mouse is NOT moved. The left side shows a fake screen with a drawn circle, LEFT / RIGHT state and the last action, and a matching circle floats over the desktop at the fake pointer position. |
+| Gesture buttons (OPEN HAND ... FIST) | Every model gesture in the list can be assigned to a function: Move pointer, Left click, Right click, Scroll wheel, Pause / resume, or Off (ignored). Click a button to cycle its function. |
 
 While calibrating, gestures are paused and the pointer is frozen. The pointer
 stays inside the calibrated area. The green outline on the camera picture
-shows the active area.
+shows the active area. The fake-mouse circle is click-through (it does not
+block the mouse) and never appears outside test mode.
 
 ## How it is built
 

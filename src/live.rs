@@ -11,7 +11,7 @@ use mausely_core::camera::Camera;
 use mausely_core::classifier::GestureClassifier;
 use mausely_core::features::compute_features;
 use mausely_core::geometry::{Landmarks, Vec2};
-use mausely_core::gesture::{EngineInput, GestureEngine, Pose};
+use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose};
 use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
 use mausely_core::settings::{self, PointerMode, Settings};
 use mausely_core::smoother::OneEuroFilter;
@@ -35,7 +35,11 @@ pub struct Snapshot {
     pub hand_valid: bool,
     pub probs: [f32; 5],
     pub pose: Option<Pose>,
+    /// Function assigned to the current gesture.
+    pub func: Option<Func>,
     pub control_on: bool,
+    /// Camera is paused: the preview is frozen and control is off.
+    pub paused_video: bool,
     pub fps: f64,
     pub palm_ms: f64,
     pub lm_ms: f64,
@@ -80,7 +84,9 @@ impl Default for Snapshot {
             hand_valid: false,
             probs: [0.0; 5],
             pose: None,
+            func: None,
             control_on: false,
+            paused_video: false,
             fps: 0.0,
             palm_ms: 0.0,
             lm_ms: 0.0,
@@ -110,6 +116,8 @@ struct Shared {
     stop: AtomicBool,
     toggle: AtomicBool,
     finished: AtomicBool,
+    /// User paused the camera / preview.
+    pause_video: AtomicBool,
     /// Calibration in progress: gestures pause and the pointer is frozen.
     calibrating: AtomicBool,
     /// Ask the worker to save the current index fingertip as a calibration point.
@@ -170,6 +178,11 @@ impl LiveHandle {
         self.shared.reset_region.store(true, Ordering::SeqCst);
     }
 
+    /// Pause or resume the camera and the preview.
+    pub fn set_paused(&self, on: bool) {
+        self.shared.pause_video.store(on, Ordering::SeqCst);
+    }
+
     /// Stop the worker and wait up to `timeout_ms` for it to release buttons and exit.
     pub fn stop_and_wait(&mut self, timeout_ms: u64) {
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -202,6 +215,7 @@ pub fn spawn(models: PathBuf, camera_index: usize, console: bool) -> LiveHandle 
         stop: AtomicBool::new(false),
         toggle: AtomicBool::new(false),
         finished: AtomicBool::new(false),
+        pause_video: AtomicBool::new(false),
         calibrating: AtomicBool::new(false),
         capture_cal: AtomicBool::new(false),
         reset_region: AtomicBool::new(false),
@@ -287,6 +301,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     let mut speed_limited: bool;
     let mut test_mode = false;
     let mut calibrating = false;
+    let mut paused_video = false;
     let mut last_action = String::from("none yet");
 
     while !shared.stop.load(Ordering::SeqCst) {
@@ -339,6 +354,51 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 win7::inject(&rel);
                 win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
             }
+        }
+        // Pause the camera: release every button, freeze the preview, keep the
+        // worker idle until the user resumes.
+        let want_pause = shared.pause_video.load(Ordering::SeqCst);
+        if want_pause != paused_video {
+            paused_video = want_pause;
+            if paused_video {
+                let mut rel: Vec<MouseAction> = Vec::new();
+                engine.set_enabled(false, &mut rel);
+                if !test_mode {
+                    win7::inject(&rel);
+                    win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
+                }
+                // Reset the gesture state so resuming starts clean.
+                let _ = engine.update(&EngineInput {
+                    time_us: last_t,
+                    hand_present: false,
+                    probs: [0.0; 5],
+                    cursor,
+                });
+                shared.capture_cal.store(false, Ordering::SeqCst);
+                last_action = "video paused".into();
+            } else {
+                last_action = "video resumed".into();
+            }
+        }
+        if paused_video {
+            // Republish the state while idle so settings, test mode and
+            // calibration changes are visible in the GUI.
+            if let Ok(mut s) = shared.state.lock() {
+                s.paused_video = true;
+                s.control_on = engine.enabled();
+                s.pose = engine.pose();
+                s.func = engine.func();
+                s.left_down = engine.left_down();
+                s.right_down = engine.right_down();
+                s.last_action = last_action.clone();
+                s.settings = cur.clone();
+                s.settings.test_mode = test_mode;
+                s.settings.calibrating = calibrating;
+                s.test_mode = test_mode;
+                s.cal_hint = shared.cal_hint.lock().unwrap().clone();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
         }
         // Toggle the button in the GUI: same effect as Ctrl+Alt+M.
         if shared.toggle.swap(false, Ordering::SeqCst) {
@@ -545,7 +605,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.hand_valid = hand_valid;
             s.probs = probs;
             s.pose = engine.pose();
+            s.func = engine.func();
             s.control_on = engine.enabled();
+            s.paused_video = false;
             s.fps = fps;
             s.palm_ms = times.palm_ms;
             s.lm_ms = times.landmark_ms;

@@ -55,7 +55,8 @@ struct MouseInput {
 #[repr(C)]
 struct Input {
     kind: u32,
-    _pad: u32,
+    // No explicit padding: repr(C) adds it on 64-bit only, so the size is
+    // 28 bytes on x86 and 40 bytes on x64, the same as Win32 INPUT.
     mi: MouseInput,
 }
 
@@ -66,6 +67,7 @@ pub fn inject(actions: &[MouseAction]) {
     use MouseActionType::*;
     const INPUT_MOUSE: u32 = 0;
     const MOVE: u32 = 0x0001;
+    const ABSOLUTE: u32 = 0x8000;
     const VIRTUAL_DESKTOP: u32 = 0x4000;
     const LEFTDOWN: u32 = 0x0002;
     const LEFTUP: u32 = 0x0004;
@@ -89,7 +91,9 @@ pub fn inject(actions: &[MouseAction]) {
             Move => {
                 // Absolute coordinates are normalised to 0..65535 over the
                 // virtual desktop (Windows 2000+ behaviour, works on Win7).
-                (MOVE | VIRTUAL_DESKTOP, 0)
+                // ABSOLUTE is required: without it Windows treats dx/dy as
+                // relative movement and the cursor runs to the bottom-right.
+                (MOVE | ABSOLUTE | VIRTUAL_DESKTOP, 0)
             }
         };
         let (dx, dy) = if a.kind == Move {
@@ -99,7 +103,6 @@ pub fn inject(actions: &[MouseAction]) {
         };
         let input = Input {
             kind: INPUT_MOUSE,
-            _pad: 0,
             mi: MouseInput { dx, dy, mouse_data: data, dw_flags: flags, time: 0, dw_extra_info: 0 },
         };
         unsafe {

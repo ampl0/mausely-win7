@@ -11,7 +11,55 @@ pub const NUM_POSES: usize = 5;
 pub type PoseProbs = [f32; NUM_POSES];
 pub const NO_HAND: u8 = 255;
 
-fn is_pinch(p: Pose) -> bool { matches!(p, Pose::PinchIndex | Pose::PinchMiddle) }
+/// Function that a model gesture is assigned to. The user can change the
+/// assignment of every pose (OPEN HAND, PINCH INDEX, ...) in the GUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Func { Move = 0, LeftClick = 1, RightClick = 2, Scroll = 3, Toggle = 4, Off = 5 }
+pub const NUM_FUNCS: usize = 6;
+pub const FUNC_NAMES: [&str; NUM_FUNCS] = [
+    "Move pointer",
+    "Left click",
+    "Right click",
+    "Scroll wheel",
+    "Pause / resume",
+    "Off (ignored)",
+];
+pub const FUNC_KEYS: [&str; NUM_FUNCS] = ["move", "left", "right", "scroll", "toggle", "off"];
+/// Default assignment: each model gesture does its natural job.
+pub const DEFAULT_FUNCS: [Func; NUM_POSES] = [
+    Func::Move,
+    Func::LeftClick,
+    Func::RightClick,
+    Func::Scroll,
+    Func::Toggle,
+];
+
+impl Func {
+    /// Next function in the cycle (used by the GUI buttons).
+    pub fn next(self) -> Func {
+        match self {
+            Func::Move => Func::LeftClick,
+            Func::LeftClick => Func::RightClick,
+            Func::RightClick => Func::Scroll,
+            Func::Scroll => Func::Toggle,
+            Func::Toggle => Func::Off,
+            Func::Off => Func::Move,
+        }
+    }
+    pub fn from_key(s: &str) -> Option<Func> {
+        FUNC_KEYS.iter().position(|k| s.eq_ignore_ascii_case(k)).map(|i| match i {
+            0 => Func::Move,
+            1 => Func::LeftClick,
+            2 => Func::RightClick,
+            3 => Func::Scroll,
+            4 => Func::Toggle,
+            _ => Func::Off,
+        })
+    }
+    pub fn key(self) -> &'static str { FUNC_KEYS[self as usize] }
+    pub fn name(self) -> &'static str { FUNC_NAMES[self as usize] }
+    fn is_click(self) -> bool { matches!(self, Func::LeftClick | Func::RightClick) }
+}
 fn argmax(p: &PoseProbs) -> usize {
     let mut best = 0;
     for i in 1..NUM_POSES { if p[i] > p[best] { best = i; } }
@@ -33,6 +81,8 @@ pub struct GestureConfig {
     pub fist_hold_us: i64,
     pub fist_rearm_us: i64,
     pub offset_decay: f32,
+    /// Function assigned to each model gesture.
+    pub funcs: [Func; NUM_POSES],
 }
 impl Default for GestureConfig {
     fn default() -> Self {
@@ -41,6 +91,7 @@ impl Default for GestureConfig {
             click_rewind_us: 100_000, drag_threshold_px: 18.0, double_click_us: 500_000,
             double_click_snap_px: 20.0, scroll_gain: 1.5, scroll_deadzone_px: 1.5,
             fist_hold_us: 800_000, fist_rearm_us: 300_000, offset_decay: 0.85,
+            funcs: DEFAULT_FUNCS,
         }
     }
 }
@@ -69,7 +120,8 @@ pub struct EngineOutput {
 pub struct GestureEngine {
     cfg: GestureConfig,
     enabled: bool,
-    pose: Option<Pose>, // None = no hand
+    pose: Option<Pose>, // None = no hand (last model gesture)
+    func: Option<Func>, // None = no hand (active function)
     ema: PoseProbs,
     ema_init: bool,
     candidate: Option<Pose>,
@@ -101,7 +153,7 @@ impl Default for GestureEngine {
 impl GestureEngine {
     pub fn new() -> Self {
         Self {
-            cfg: GestureConfig::default(), enabled: false, pose: None,
+            cfg: GestureConfig::default(), enabled: false, pose: None, func: None,
             ema: [0.0; NUM_POSES], ema_init: false, candidate: None, candidate_frames: 0,
             need_move_first: false, left_down: false, right_down: false, frozen: false,
             freeze_pos: Vec2::default(), freeze_anchor: Vec2::default(), offset: Vec2::default(),
@@ -119,6 +171,8 @@ impl GestureEngine {
     }
     pub fn enabled(&self) -> bool { self.enabled }
     pub fn pose(&self) -> Option<Pose> { self.pose }
+    /// Function that the current model gesture is assigned to.
+    pub fn func(&self) -> Option<Func> { self.func }
     pub fn smoothed_probs(&self) -> PoseProbs { self.ema }
     pub fn counters(&self) -> &GestureCounters { &self.counters }
     pub fn frozen(&self) -> bool { self.frozen }
@@ -146,25 +200,25 @@ impl GestureEngine {
         }
         best
     }
-    fn exit_pose(&mut self, from: Pose, inp: &EngineInput, out: &mut MouseActions) {
-        if from == Pose::PinchIndex && self.left_down {
+    fn exit_func(&mut self, from: Func, inp: &EngineInput, out: &mut MouseActions) {
+        if from == Func::LeftClick && self.left_down {
             out.push(MouseAction::simple(MouseActionType::LeftUp));
             self.left_down = false;
         }
-        if from == Pose::PinchMiddle && self.right_down {
+        if from == Func::RightClick && self.right_down {
             out.push(MouseAction::simple(MouseActionType::RightUp));
             self.right_down = false;
         }
-        if from == Pose::Fist { self.fist_end_us = inp.time_us; }
-        if self.frozen || is_pinch(from) || from == Pose::Scroll || from == Pose::Fist {
+        if from == Func::Toggle { self.fist_end_us = inp.time_us; }
+        if self.frozen || from.is_click() || from == Func::Scroll || from == Func::Toggle {
             self.offset = self.cursor_out - inp.cursor;
         }
         self.frozen = false;
     }
-    fn enter_pose(&mut self, to: Pose, inp: &EngineInput, out: &mut MouseActions) {
-        if is_pinch(to) {
+    fn enter_func(&mut self, to: Func, inp: &EngineInput, out: &mut MouseActions) {
+        if to.is_click() {
             let mut at = self.rewound_cursor(inp.time_us);
-            if to == Pose::PinchIndex {
+            if to == Func::LeftClick {
                 let quick = inp.time_us - self.last_click_us <= self.cfg.double_click_us;
                 if quick && (at - self.last_click_pos).len() <= self.cfg.double_click_snap_px {
                     at = self.last_click_pos;
@@ -175,21 +229,21 @@ impl GestureEngine {
             }
             if self.enabled {
                 self.emit_move(at, out);
-                out.push(MouseAction::simple(if to == Pose::PinchIndex { MouseActionType::LeftDown } else { MouseActionType::RightDown }));
-                if to == Pose::PinchIndex { self.left_down = true; self.counters.left_clicks += 1; }
+                out.push(MouseAction::simple(if to == Func::LeftClick { MouseActionType::LeftDown } else { MouseActionType::RightDown }));
+                if to == Func::LeftClick { self.left_down = true; self.counters.left_clicks += 1; }
                 else { self.right_down = true; self.counters.right_clicks += 1; }
             }
             self.cursor_out = at;
             self.frozen = true;
             self.freeze_pos = at;
             self.freeze_anchor = inp.cursor;
-        } else if to == Pose::Scroll {
+        } else if to == Func::Scroll {
             self.frozen = true;
             self.freeze_pos = self.cursor_out;
             self.scroll_last = inp.cursor;
             self.scroll_acc_x = 0.0;
             self.scroll_acc_y = 0.0;
-        } else if to == Pose::Fist {
+        } else if to == Func::Toggle {
             self.fist_start_us = inp.time_us;
         }
     }
@@ -200,8 +254,9 @@ impl GestureEngine {
 
         if !inp.hand_present {
             self.release_buttons(out);
-            if self.pose == Some(Pose::Fist) { self.fist_end_us = inp.time_us; }
+            if self.func == Some(Func::Toggle) { self.fist_end_us = inp.time_us; }
             self.pose = None;
+            self.func = None;
             self.ema_init = false;
             self.candidate_frames = 0;
             self.frozen = false;
@@ -222,13 +277,16 @@ impl GestureEngine {
 
         if self.pose.is_none() {
             self.pose = Some(Pose::Move);
-            self.need_move_first = is_pinch(best);
+            self.need_move_first = self.cfg.funcs[Pose::Move as usize].is_click();
+            let f = self.cfg.funcs[Pose::Move as usize];
+            self.func = Some(f);
+            self.enter_func(f, inp, out);
         }
         if self.need_move_first && best == Pose::Move && self.ema[0] >= self.cfg.enter_prob {
             self.need_move_first = false;
         }
 
-        let allowed = !(self.need_move_first && is_pinch(best));
+        let allowed = !(self.need_move_first && self.cfg.funcs[best as usize].is_click());
         let cur = self.pose.unwrap();
         if best != cur && allowed && self.ema[best as usize] >= self.cfg.enter_prob && self.ema[cur as usize] <= self.cfg.exit_prob {
             if self.candidate == Some(best) { self.candidate_frames += 1; } else { self.candidate_frames = 1; }
@@ -238,31 +296,35 @@ impl GestureEngine {
             self.candidate = None;
         }
         if self.candidate_frames >= self.cfg.enter_frames {
-            self.exit_pose(cur, inp, out);
+            let nf = self.cfg.funcs[best as usize];
             self.pose = Some(best);
             self.candidate_frames = 0;
-            self.enter_pose(best, inp, out);
+            if Some(nf) != self.func {
+                if let Some(old) = self.func { self.exit_func(old, inp, out); }
+                self.func = Some(nf);
+                self.enter_func(nf, inp, out);
+            }
         }
 
-        match self.pose.unwrap() {
-            Pose::Move => {
+        match self.func.unwrap_or(Func::Off) {
+            Func::Move => {
                 self.offset = self.offset * self.cfg.offset_decay;
                 if self.offset.len() < 0.5 { self.offset = Vec2::default(); }
                 if self.enabled { self.emit_move(inp.cursor + self.offset, out); }
                 else { self.cursor_out = inp.cursor + self.offset; }
             }
-            Pose::PinchIndex | Pose::PinchMiddle => {
+            Func::LeftClick | Func::RightClick => {
                 if self.frozen && (inp.cursor - self.freeze_anchor).len() > self.cfg.drag_threshold_px {
                     self.frozen = false;
                     self.offset = self.freeze_pos - inp.cursor;
-                    if self.pose == Some(Pose::PinchIndex) && self.left_down { self.counters.drags += 1; }
+                    if self.func == Some(Func::LeftClick) && self.left_down { self.counters.drags += 1; }
                 }
                 if !self.frozen {
                     if self.enabled { self.emit_move(inp.cursor + self.offset, out); }
                     else { self.cursor_out = inp.cursor + self.offset; }
                 }
             }
-            Pose::Scroll => {
+            Func::Scroll => {
                 let d = inp.cursor - self.scroll_last;
                 self.scroll_last = inp.cursor;
                 if d.len() >= self.cfg.scroll_deadzone_px {
@@ -277,7 +339,7 @@ impl GestureEngine {
                 if self.enabled && wx != 0 { out.push(MouseAction { kind: MouseActionType::HWheel, x: 0, y: 0, amount: wx }); }
                 if self.enabled { self.counters.scroll_units += (wy.abs() + wx.abs()) as i64; }
             }
-            Pose::Fist => {
+            Func::Toggle => {
                 if self.fist_armed {
                     res.fist_progress = (((inp.time_us - self.fist_start_us) as f32) / (self.cfg.fist_hold_us as f32)).clamp(0.0, 1.0);
                     if inp.time_us - self.fist_start_us >= self.cfg.fist_hold_us {
@@ -288,8 +350,9 @@ impl GestureEngine {
                     }
                 }
             }
+            Func::Off => {}
         }
-        if self.pose != Some(Pose::Fist) && !self.fist_armed && inp.time_us - self.fist_end_us >= self.cfg.fist_rearm_us {
+        if self.func != Some(Func::Toggle) && !self.fist_armed && inp.time_us - self.fist_end_us >= self.cfg.fist_rearm_us {
             self.fist_armed = true;
         }
 

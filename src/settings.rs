@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::geometry::Vec2;
-use crate::gesture::GestureConfig;
+use crate::gesture::{Func, GestureConfig, DEFAULT_FUNCS, NUM_POSES};
 use crate::mouse::ActiveRegion;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,9 @@ pub struct Settings {
     pub deadzone: u8,
     /// Working area of the picture in mirrored normalized coordinates.
     pub region: ActiveRegion,
+    /// Function assigned to each of the 5 gesture classes of the model
+    /// (OPEN HAND, PINCH INDEX, PINCH MIDDLE, SCROLL, FIST).
+    pub funcs: [Func; NUM_POSES],
     /// Fake mouse test mode. Never saved to the file.
     pub test_mode: bool,
     /// Calibration in progress: gestures paused, pointer frozen. Never saved.
@@ -40,6 +43,7 @@ impl Default for Settings {
             speed: 6,
             deadzone: 2,
             region: ActiveRegion::default(),
+            funcs: DEFAULT_FUNCS,
             test_mode: false,
             calibrating: false,
         }
@@ -77,17 +81,20 @@ impl Settings {
     }
 
     /// Gesture state machine tuning for the chosen stability.
+    /// Stability 5 gives the upstream defaults (alpha 0.6, enter 0.6, exit 0.35,
+    /// one frame); lower is quicker and more eager, higher is stricter.
     pub fn gesture_config(&self, double_click_us: i64) -> GestureConfig {
         let s = self.stability as i32;
         GestureConfig {
-            ema_alpha: 0.35 + 0.03 * s as f32,
-            enter_prob: 0.55 + 0.02 * s as f32,
-            exit_prob: 0.45 - 0.015 * s as f32,
-            enter_frames: 1 + s / 4,
+            ema_alpha: 0.45 + 0.03 * s as f32,
+            enter_prob: 0.40 + 0.04 * s as f32,
+            exit_prob: 0.50 - 0.03 * s as f32,
+            enter_frames: 1 + s / 6,
             fist_hold_us: 1_000_000,
             fist_rearm_us: 400_000,
             double_click_us,
-            drag_threshold_px: 22.0 + s as f32,
+            drag_threshold_px: 12.0 + 1.5 * s as f32,
+            funcs: self.funcs,
             ..GestureConfig::default()
         }
     }
@@ -122,6 +129,18 @@ impl Settings {
                         PointerMode::IndexTip
                     };
                 }
+                "func_open" | "func_pinch_index" | "func_pinch_middle" | "func_scroll" | "func_fist" => {
+                    if let Some(f) = Func::from_key(v) {
+                        let i = match k {
+                            "func_open" => 0,
+                            "func_pinch_index" => 1,
+                            "func_pinch_middle" => 2,
+                            "func_scroll" => 3,
+                            _ => 4,
+                        };
+                        s.funcs[i] = f;
+                    }
+                }
                 "stability" | "speed" => {
                     if let Ok(n) = v.parse::<i32>() {
                         let n = n.clamp(1, 10) as u8;
@@ -146,7 +165,7 @@ impl Settings {
 
     pub fn to_ini(&self) -> String {
         format!(
-            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\n",
+            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\nfunc_open={}\nfunc_pinch_index={}\nfunc_pinch_middle={}\nfunc_scroll={}\nfunc_fist={}\n",
             match self.pointer {
                 PointerMode::IndexTip => "index",
                 PointerMode::Palm => "palm",
@@ -157,7 +176,12 @@ impl Settings {
             self.region.x0,
             self.region.y0,
             self.region.x1,
-            self.region.y1
+            self.region.y1,
+            self.funcs[0].key(),
+            self.funcs[1].key(),
+            self.funcs[2].key(),
+            self.funcs[3].key(),
+            self.funcs[4].key()
         )
     }
 
