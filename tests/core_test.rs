@@ -1,0 +1,77 @@
+use mausely_core::features::{compute_features, NUM_FEATURES};
+use mausely_core::geometry::{Landmarks, Vec2, Vec3};
+
+fn base_hand() -> Landmarks {
+    let mut lm = [Vec3::default(); 21];
+    for (i, p) in lm.iter_mut().enumerate() {
+        let a = i as f32 * 0.3;
+        *p = Vec3::new((a.cos()) * 0.1, (a.sin()) * 0.1, (i as f32) * 0.01);
+    }
+    lm[0] = Vec3::new(0.0, 0.0, 0.0);
+    lm
+}
+
+#[test]
+fn features_have_81_finite_values() {
+    let f = compute_features(&base_hand());
+    assert_eq!(f.len(), NUM_FEATURES);
+    assert!(f.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn features_are_translation_invariant() {
+    let a = base_hand();
+    let f1 = compute_features(&a);
+    let mut b = a;
+    for p in b.iter_mut() {
+        *p = Vec3::new(p.x + 5.0, p.y - 1.5, p.z + 2.0);
+    }
+    let f2 = compute_features(&b);
+    let max = f1.iter().zip(f2.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(max < 1e-4, "max diff {max}");
+}
+
+#[test]
+fn cursor_mapping_mirrors_and_clamps() {
+    use mausely_core::mouse::{ActiveRegion, CursorMapper, ScreenRect};
+    let m = CursorMapper::new(ActiveRegion::default(), true, ScreenRect { left: 0, top: 0, width: 100, height: 50 });
+    let p = m.to_screen(Vec2::new(0.5, 0.45));
+    assert!((p.x - 49.5).abs() < 0.5);
+    assert!(m.to_screen(Vec2::new(-5.0, 99.0)).x == 99.0);
+}
+
+#[test]
+fn gesture_pinch_click_and_release() {
+    use mausely_core::gesture::{EngineInput, GestureEngine, Pose};
+    use mausely_core::mouse::MouseActionType;
+    let mut e = GestureEngine::new();
+    let mut out = Vec::new();
+    e.set_enabled(true, &mut out);
+    let mv = |t, x| EngineInput { time_us: t, hand_present: true, probs: [0.95, 0.02, 0.01, 0.01, 0.01], cursor: Vec2::new(x, 10.0) };
+    e.update(&mv(0, 50.0));
+    e.update(&mv(33_000, 80.0));
+    let pinch = EngineInput { time_us: 66_000, hand_present: true, probs: [0.01, 0.97, 0.01, 0.005, 0.005], cursor: Vec2::new(300.0, 10.0) };
+    e.update(&pinch);
+    let o = e.update(&EngineInput { time_us: 70_000, ..pinch });
+    assert_eq!(e.pose(), Some(Pose::PinchIndex));
+    assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown));
+    let mut released = e.update(&mv(99_000, 300.0)).actions;
+    released.extend(e.update(&mv(105_000, 300.0)).actions);
+    assert!(released.iter().any(|a| a.kind == MouseActionType::LeftUp));
+}
+
+#[test]
+fn fist_hold_toggles_control() {
+    use mausely_core::gesture::{EngineInput, GestureEngine, Pose};
+    let mut e = GestureEngine::new();
+    let mut out: Vec<mausely_core::mouse::MouseAction> = Vec::new();
+    let fist = |t| EngineInput { time_us: t, hand_present: true, probs: [0.01, 0.01, 0.01, 0.01, 0.96], cursor: Vec2::new(200.0, 100.0) };
+    e.update(&EngineInput { time_us: 0, hand_present: true, probs: [0.95, 0.01, 0.01, 0.01, 0.02], cursor: Vec2::new(200.0, 100.0) });
+    e.update(&fist(30_000));
+    e.update(&fist(35_000));
+    assert_eq!(e.pose(), Some(Pose::Fist));
+    let o = e.update(&fist(900_000));
+    assert!(o.toggled || e.enabled());
+    e.set_enabled(false, &mut out);
+    let _ = out;
+}
