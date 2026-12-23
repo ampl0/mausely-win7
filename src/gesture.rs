@@ -2,7 +2,7 @@
 //! Pure logic (no OS calls) so it can be unit tested.
 
 use std::collections::VecDeque;
-use crate::geometry::Vec2;
+use crate::geometry::{Landmarks, Vec2, Vec3};
 use crate::mouse::{MouseAction, MouseActionType, MouseActions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +60,46 @@ impl Func {
     pub fn name(self) -> &'static str { FUNC_NAMES[self as usize] }
     fn is_click(self) -> bool { matches!(self, Func::LeftClick | Func::RightClick) }
 }
+/// Windows wheel delta per notch.
+pub const WHEEL_DELTA: f32 = 120.0;
+
+/// Whole wheel notches inside an accumulator (round toward zero).
+fn whole_notches(v: f32) -> f32 {
+    if v >= 1.0 { v.floor() } else if v <= -1.0 { v.ceil() } else { 0.0 }
+}
+
+fn dist3(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Tell SCROLL (V sign) from PINCH MIDDLE with quick hand geometry.
+/// In PINCH MIDDLE the thumb tip touches the middle fingertip. In the V sign
+/// the thumb stays away from the middle fingertip. The AI model sometimes
+/// mixes the two, so the distance fixes the winner of these two classes.
+/// Returns true when the top class is one of the two and was adjusted.
+pub fn refine_scroll_pinch(probs: &mut PoseProbs, world: &Landmarks) -> bool {
+    let best = argmax(probs);
+    let (pi, ps) = (Pose::PinchMiddle as usize, Pose::Scroll as usize);
+    if best != pi && best != ps {
+        return false;
+    }
+    let palm = dist3(world[0], world[9]);
+    if palm < 1e-5 {
+        return false;
+    }
+    let thumb_middle = dist3(world[4], world[12]) / palm;
+    let want = if thumb_middle < 0.55 { pi } else { ps };
+    let sum = (probs[pi] + probs[ps]).clamp(0.4, 1.0);
+    let win = (sum * 0.88).max(probs[want]).min(1.0);
+    let lose = (sum * 0.12).min(1.0 - win);
+    probs[pi] = if want == pi { win } else { lose };
+    probs[ps] = if want == ps { win } else { lose };
+    true
+}
+
 fn argmax(p: &PoseProbs) -> usize {
     let mut best = 0;
     for i in 1..NUM_POSES { if p[i] > p[best] { best = i; } }
@@ -286,9 +326,16 @@ impl GestureEngine {
             self.need_move_first = false;
         }
 
-        let allowed = !(self.need_move_first && self.cfg.funcs[best as usize].is_click());
+        let best_func = self.cfg.funcs[best as usize];
+        let allowed = !(self.need_move_first && best_func.is_click());
+        // Click gestures start a little easier so quick pinches are not lost.
+        let enter = if best_func.is_click() {
+            (self.cfg.enter_prob - 0.12).max(0.30)
+        } else {
+            self.cfg.enter_prob
+        };
         let cur = self.pose.unwrap();
-        if best != cur && allowed && self.ema[best as usize] >= self.cfg.enter_prob && self.ema[cur as usize] <= self.cfg.exit_prob {
+        if best != cur && allowed && self.ema[best as usize] >= enter && self.ema[cur as usize] <= self.cfg.exit_prob {
             if self.candidate == Some(best) { self.candidate_frames += 1; } else { self.candidate_frames = 1; }
             self.candidate = Some(best);
         } else {
@@ -328,16 +375,20 @@ impl GestureEngine {
                 let d = inp.cursor - self.scroll_last;
                 self.scroll_last = inp.cursor;
                 if d.len() >= self.cfg.scroll_deadzone_px {
+                    // scroll_gain is in wheel notches per pixel.
                     self.scroll_acc_y += -d.y * self.cfg.scroll_gain;
                     self.scroll_acc_x += d.x * self.cfg.scroll_gain;
                 }
-                let wy = self.scroll_acc_y as i32;
-                let wx = self.scroll_acc_x as i32;
-                self.scroll_acc_y -= wy as f32;
-                self.scroll_acc_x -= wx as f32;
+                // Windows wheel messages use WHEEL_DELTA (120) units per notch.
+                let ny = whole_notches(self.scroll_acc_y);
+                let nx = whole_notches(self.scroll_acc_x);
+                self.scroll_acc_y -= ny;
+                self.scroll_acc_x -= nx;
+                let wy = (ny * WHEEL_DELTA) as i32;
+                let wx = (nx * WHEEL_DELTA) as i32;
                 if self.enabled && wy != 0 { out.push(MouseAction { kind: MouseActionType::Wheel, x: 0, y: 0, amount: wy }); }
                 if self.enabled && wx != 0 { out.push(MouseAction { kind: MouseActionType::HWheel, x: 0, y: 0, amount: wx }); }
-                if self.enabled { self.counters.scroll_units += (wy.abs() + wx.abs()) as i64; }
+                if self.enabled { self.counters.scroll_units += (ny.abs() + nx.abs()) as i64; }
             }
             Func::Toggle => {
                 if self.fist_armed {

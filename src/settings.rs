@@ -24,6 +24,14 @@ pub struct Settings {
     pub speed: u8,
     /// 0..=10 dead zone (2 screen pixels per step).
     pub deadzone: u8,
+    /// How long the stop/resume gesture must be held, in milliseconds.
+    pub fist_hold_ms: u16,
+    /// 1..=10 scroll wheel speed.
+    pub scroll_speed: u8,
+    /// 1..=10 how far the hand must move before a click becomes a drag.
+    pub drag_level: u8,
+    /// Use hand geometry to tell SCROLL (V sign) from PINCH MIDDLE.
+    pub smart_scroll: bool,
     /// Working area of the picture in mirrored normalized coordinates.
     pub region: ActiveRegion,
     /// Function assigned to each of the 5 gesture classes of the model
@@ -39,9 +47,13 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             pointer: PointerMode::IndexTip,
-            stability: 5,
+            stability: 7,
             speed: 6,
-            deadzone: 2,
+            deadzone: 3,
+            fist_hold_ms: 800,
+            scroll_speed: 5,
+            drag_level: 5,
+            smart_scroll: true,
             region: ActiveRegion::default(),
             funcs: DEFAULT_FUNCS,
             test_mode: false,
@@ -56,6 +68,9 @@ impl Settings {
         self.stability = self.stability.clamp(1, 10);
         self.speed = self.speed.clamp(1, 10);
         self.deadzone = self.deadzone.min(10);
+        self.fist_hold_ms = self.fist_hold_ms.clamp(200, 3000);
+        self.scroll_speed = self.scroll_speed.clamp(1, 10);
+        self.drag_level = self.drag_level.clamp(1, 10);
         let r = &mut self.region;
         r.x0 = r.x0.clamp(0.0, 0.9);
         r.y0 = r.y0.clamp(0.0, 0.9);
@@ -75,9 +90,22 @@ impl Settings {
 
     /// One Euro filter (min_cutoff, beta) for the chosen stability.
     /// The input is in screen pixels, so speed is in pixels per second.
+    /// Low stability = quick but more shaky; high stability = steady.
     pub fn smooth_params(&self) -> (f64, f64) {
-        let inv = (10 - self.stability) as f64;
-        (0.3 + 0.25 * inv, 0.015 + 0.012 * inv)
+        let t = (self.stability.clamp(1, 10) - 1) as f64 / 9.0;
+        let min_cutoff = 1.6 * 0.14f64.powf(t);
+        let beta = 0.08 * 0.10f64.powf(t);
+        (min_cutoff, beta)
+    }
+
+    /// Scroll wheel speed in notches per screen pixel.
+    pub fn scroll_gain(&self) -> f32 {
+        self.scroll_speed.clamp(1, 10) as f32 / 80.0
+    }
+
+    /// Hand movement (screen pixels) that turns a click into a drag.
+    pub fn drag_threshold_px(&self) -> f32 {
+        10.0 + 4.0 * self.drag_level.clamp(1, 10) as f32
     }
 
     /// Gesture state machine tuning for the chosen stability.
@@ -90,10 +118,12 @@ impl Settings {
             enter_prob: 0.40 + 0.04 * s as f32,
             exit_prob: 0.50 - 0.03 * s as f32,
             enter_frames: 1 + s / 6,
-            fist_hold_us: 1_000_000,
+            fist_hold_us: self.fist_hold_ms as i64 * 1000,
             fist_rearm_us: 400_000,
             double_click_us,
-            drag_threshold_px: 12.0 + 1.5 * s as f32,
+            drag_threshold_px: self.drag_threshold_px(),
+            click_rewind_us: 80_000,
+            scroll_gain: self.scroll_gain(),
             funcs: self.funcs,
             ..GestureConfig::default()
         }
@@ -152,6 +182,24 @@ impl Settings {
                         s.deadzone = n.clamp(0, 10) as u8;
                     }
                 }
+                "fist_hold_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        s.fist_hold_ms = n.clamp(200, 3000) as u16;
+                    }
+                }
+                "scroll_speed" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        s.scroll_speed = n.clamp(1, 10) as u8;
+                    }
+                }
+                "drag_level" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        s.drag_level = n.clamp(1, 10) as u8;
+                    }
+                }
+                "smart_scroll" => {
+                    s.smart_scroll = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                }
                 "region_x0" => { if let Ok(x) = v.parse::<f32>() { s.region.x0 = x; } }
                 "region_y0" => { if let Ok(y) = v.parse::<f32>() { s.region.y0 = y; } }
                 "region_x1" => { if let Ok(x) = v.parse::<f32>() { s.region.x1 = x; } }
@@ -165,7 +213,7 @@ impl Settings {
 
     pub fn to_ini(&self) -> String {
         format!(
-            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\nfunc_open={}\nfunc_pinch_index={}\nfunc_pinch_middle={}\nfunc_scroll={}\nfunc_fist={}\n",
+            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nfist_hold_ms={}\nscroll_speed={}\ndrag_level={}\nsmart_scroll={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\nfunc_open={}\nfunc_pinch_index={}\nfunc_pinch_middle={}\nfunc_scroll={}\nfunc_fist={}\n",
             match self.pointer {
                 PointerMode::IndexTip => "index",
                 PointerMode::Palm => "palm",
@@ -173,6 +221,10 @@ impl Settings {
             self.stability,
             self.speed,
             self.deadzone,
+            self.fist_hold_ms,
+            self.scroll_speed,
+            self.drag_level,
+            if self.smart_scroll { 1 } else { 0 },
             self.region.x0,
             self.region.y0,
             self.region.x1,

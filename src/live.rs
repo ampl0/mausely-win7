@@ -270,8 +270,8 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     if console {
         println!("mausely (Win7/Rust) — camera #{} {}x{}", camera_index, camera.width(), camera.height());
         println!("Open hand = move, pinch thumb+index = left click/drag, thumb+middle = right click,");
-        println!("V sign = scroll, hold a fist 1 s = pause/resume. Ctrl+Alt+M toggles, ESC quits.");
-        println!("Starts PAUSED. Hold a fist for 1 second to start controlling the mouse.");
+        println!("V sign = scroll, hold a fist = pause/resume (hold time is in the GUI settings).");
+        println!("Ctrl+Alt+M toggles, ESC quits. Starts PAUSED: hold a fist, or click the status box.");
     }
     set_stage(shared, "Running");
 
@@ -456,6 +456,10 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 hand_valid = true;
                 landmarks = Some(lm.image);
                 probs = classifier.classify(&compute_features(&lm.world));
+                if cur.smart_scroll {
+                    // Hand geometry keeps the V sign (scroll) apart from pinch middle.
+                    mausely_core::gesture::refine_scroll_pinch(&mut probs, &lm.world);
+                }
                 let tip = lm.image[8];
                 let tx = (tip.x / fw).clamp(0.0, 1.0);
                 let ty = (tip.y / fh).clamp(0.0, 1.0);

@@ -38,11 +38,14 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
      button that freezes the camera and the preview;
    - right: a big clickable status box (green = ON, gray = OFF, amber =
      paused / calibrating), the current gesture and the function it runs,
-     fps / timing, the settings buttons, the gesture-to-function list and
-     "Exit";
+     fps / timing, the settings buttons (including the hold time of the
+     stop/resume gesture), the gesture-to-function list and "Exit";
+   - every control is drawn directly on the window page, so nothing can
+     disappear when the window is resized or scrolled; on narrow screens the
+     camera column shrinks and the right panel stays visible;
 
    It starts **paused**. Click the big status box (or press `Ctrl+Alt+M`, or
-   hold the pause/resume gesture for ~1 second while the bar fills) to turn
+   hold the pause/resume gesture for the set time while the bar fills) to turn
    control ON. Click it again to stop. `ESC` (window in front) or the close
    button quits.
    When started from a command prompt, the console stays; when started by
@@ -56,7 +59,7 @@ Default gesture → function assignment (every row can be changed in the window)
 | PINCH INDEX | Left click; keep pinching and move to drag |
 | PINCH MIDDLE | Right click |
 | SCROLL | Scroll wheel |
-| FIST held ~1 s | Pause / resume control |
+| FIST held (default 0.8 s) | Pause / resume control |
 
 Other commands:
 ```
@@ -78,14 +81,22 @@ saved in `mausely.ini` next to the EXE and load again on the next start.
 |---|---|
 | Big status box (green / gray / amber) | Click to start or stop control. When the video is paused, click to resume it. |
 | Pointer: INDEX FINGERTIP / PALM CENTRE | What moves the cursor: the tip of the index finger, or the middle of the palm. |
-| Stability - / + (1..10) | More = smoother and slower switching between gestures. Less = quicker and more eager. |
-| Speed limit - / + (1..10) | Fastest cursor move per second. Stops the pointer from jumping across the screen. |
-| Dead zone - / + (0..10) | Ignore small hand moves (2 screen pixels per step). |
+| Stability - / + (1..10) | More = steadier pointer and slower switching between gestures. Less = quicker and more shaky. |
+| Pointer speed - / + (1..10) | Fastest cursor move per second. Stops the pointer from jumping across the screen. |
+| Dead zone - / + (0..10) | Ignore small hand moves (2 screen pixels per step). Higher = less shaking. |
+| Fist hold to stop - / + (0.2 .. 3.0 s) | How long the stop/resume gesture must be held before control turns ON or OFF. |
+| Scroll speed - / + (1..10) | Scroll wheel speed. |
+| Drag start - / + (1..10) | How far the hand must move while pinching before a click becomes a drag. Higher = clicks stay still more easily. |
+| Scroll check (V sign vs pinch): ON / OFF | Uses hand geometry (thumb to middle fingertip distance) to keep the V sign (scroll) and PINCH MIDDLE apart, because the AI model sometimes mixes them. |
 | Calibrate area | Two points: point the index finger at one corner of your working area, click "Set point 1"; move to the opposite corner, click "Set point 2". The area is saved. |
 | Reset area | Back to the default middle area of the picture. |
 | Pause video (freeze) | Stops the camera and the preview, turns control off and releases every mouse button. Click again to resume. |
 | Test mode: ON (fake mouse circle) | The real mouse is NOT moved. The left side shows a fake screen with a drawn circle, LEFT / RIGHT state and the last action, and a matching circle floats over the desktop at the fake pointer position. |
 | Gesture buttons (OPEN HAND ... FIST) | Every model gesture in the list can be assigned to a function: Move pointer, Left click, Right click, Scroll wheel, Pause / resume, or Off (ignored). Click a button to cycle its function. |
+
+The model has 5 gestures (OPEN HAND, PINCH INDEX, PINCH MIDDLE, SCROLL, FIST).
+Each one can run any of 6 functions (move, left click, right click, scroll,
+pause/resume, off), so there are 6 x 5 = 30 assignments to choose from.
 
 While calibrating, gestures are paused and the pointer is frozen. The pointer
 stays inside the calibrated area. The green outline on the camera picture

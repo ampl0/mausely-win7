@@ -2,6 +2,10 @@
 //! control status, settings, gesture-to-function assignment and fake-mouse
 //! test mode. Uses only Windows 7 APIs (user32 + gdi32), so there is no extra
 //! DLL and no GPU requirement.
+//!
+//! Every control is drawn directly on the page (no child windows), so buttons
+//! cannot vanish when the window is resized or scrolled. Clicks are matched
+//! against the rectangles drawn in the last paint.
 #![cfg(windows)]
 
 use std::ffi::c_void;
@@ -145,11 +149,11 @@ extern "system" {
     fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> i32;
     fn FillRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
     fn DrawTextW(hdc: HDC, text: *const u16, len: i32, rc: *mut RECT, format: u32) -> i32;
-    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
-    fn SendMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
     fn GetForegroundWindow() -> HWND;
     fn GetSystemMetrics(index: i32) -> i32;
     fn GetAsyncKeyState(vk: i32) -> i16;
+    fn GetCursorPos(pt: *mut POINT) -> i32;
+    fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> i32;
     fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> i32;
     fn SetScrollInfo(hwnd: HWND, bar: i32, info: *const SCROLLINFO, redraw: i32) -> i32;
@@ -224,13 +228,8 @@ const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
-const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
-const WS_CHILD: u32 = 0x4000_0000;
-const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_POPUP: u32 = 0x8000_0000;
-const BS_PUSHBUTTON: u32 = 0;
 const CS_VREDRAW: u32 = 1;
 const CS_HREDRAW: u32 = 2;
 const SW_SHOW: i32 = 5;
@@ -242,10 +241,8 @@ const WM_PAINT: u32 = 15;
 const WM_CLOSE: u32 = 16;
 const WM_ERASEBKGND: u32 = 20;
 const WM_KEYDOWN: u32 = 0x0100;
-const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_VSCROLL: u32 = 0x0115;
-const WM_SETFONT: u32 = 0x0030;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const VK_ESCAPE: i32 = 0x1B;
@@ -257,7 +254,6 @@ const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const LWA_COLORKEY: u32 = 1;
 const SWP_NOSIZE: u32 = 0x0001;
-const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SB_VERT: i32 = 1;
@@ -275,6 +271,7 @@ const SB_TOP: u32 = 6;
 const SB_BOTTOM: u32 = 7;
 const SPI_GETWORKAREA: u32 = 0x30;
 
+const ID_STATUS: usize = 1;
 const ID_EXIT: usize = 2;
 const ID_POINTER: usize = 3;
 const ID_STAB_MINUS: usize = 4;
@@ -287,8 +284,15 @@ const ID_CAL: usize = 10;
 const ID_RESET: usize = 11;
 const ID_TEST: usize = 12;
 const ID_PAUSE: usize = 13;
+const ID_FIST_MINUS: usize = 14;
+const ID_FIST_PLUS: usize = 15;
+const ID_SCROLL_MINUS: usize = 16;
+const ID_SCROLL_PLUS: usize = 17;
+const ID_DRAG_MINUS: usize = 18;
+const ID_DRAG_PLUS: usize = 19;
+const ID_SMART: usize = 20;
 /// First ID of the five gesture-function buttons (OPEN HAND..FIST).
-const ID_GEST_BASE: usize = 20;
+const ID_GEST_BASE: usize = 30;
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -313,59 +317,30 @@ const DEFAULT_CHARSET: u32 = 1;
 const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
 
-// Page layout (logical content; the window scrolls vertically when smaller).
-// PAGE_H is chosen so the whole page fits a 768-pixel-high screen.
+// Page layout (logical; the page scrolls vertically and adapts to the width).
 const PAGE_W: i32 = 1004;
 const PAGE_H: i32 = 690;
-const VID_X: i32 = 14;
-const VID_Y: i32 = 14;
-const VID_W: i32 = 640;
-const VID_H: i32 = 480;
-const BARS_LABEL_Y: i32 = 502;
-const BARS_Y0: i32 = 524;
-const PAUSE_X: i32 = 14;
-const PAUSE_Y: i32 = 600;
-const PAUSE_W: i32 = 176;
-const PAUSE_H: i32 = 30;
-const PANEL_L: i32 = 662;
-const PANEL_T: i32 = 8;
-const PANEL_R: i32 = 996;
-const PANEL_B: i32 = 682;
-const PX: i32 = 674;
-const PW: i32 = 310;
-const STATUS_Y: i32 = 68;
-const STATUS_H: i32 = 46;
-const CUR_LABEL_Y: i32 = 120;
-const CUR_GESTURE_Y: i32 = 132;
-const CUR_FUNC_Y: i32 = 162;
-const PROGRESS_Y: i32 = 178;
-const INFO_Y: i32 = 190;
-const INFO_STEP: i32 = 18;
-const DIV1_Y: i32 = 268;
-const SET_LABEL_Y: i32 = 274;
-const ROW_Y: i32 = 288;
-const ROW_H: i32 = 28;
+const PANEL_W: i32 = 338;
+const MARGIN: i32 = 14;
+const GAP: i32 = 12;
+const ROW_H: i32 = 29;
 const ROW_BTN_H: i32 = 24;
-const ROW_SMALL_W: i32 = 36;
-const ROW_SMALL_DX: i32 = 234; // '-' button, relative to PX
-const ROW_PLUS_DX: i32 = 274; // '+' button, relative to PX
-const BTN_FULL_W: i32 = 310;
-const BTN_HALF_W: i32 = 176;
-const DIV2_Y: i32 = 462;
-const GEST_LABEL_Y: i32 = 466;
-const GEST_Y: i32 = 478;
-const GEST_H: i32 = 26;
-const GEST_BTN_DX: i32 = 102; // relative to PX
-const GEST_BTN_W: i32 = 208;
-const GEST_BTN_H: i32 = 21;
-const HINT_Y: i32 = 612;
-const EXIT_Y: i32 = 648;
-const EXIT_H: i32 = 28;
+const SMALL_BTN_W: i32 = 34;
+const GEST_ROW_H: i32 = 27;
+const GEST_BTN_H: i32 = 22;
+const GEST_BTN_W: i32 = 186;
 
 /// Size of the fake-mouse circle window.
 const DOT: i32 = 40;
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+const fn lighten(c: u32, d: u32) -> u32 {
+    let r = (c & 0xFF) + d;
+    let g = ((c >> 8) & 0xFF) + d;
+    let b = ((c >> 16) & 0xFF) + d;
+    let (r, g, b) = (if r > 255 { 255 } else { r }, if g > 255 { 255 } else { g }, if b > 255 { 255 } else { b });
     r | (g << 8) | (b << 16)
 }
 const C_BG: u32 = rgb(16, 20, 26);
@@ -379,6 +354,8 @@ const C_RED: u32 = rgb(214, 72, 58);
 const C_AMBER: u32 = rgb(240, 170, 50);
 const C_GRAY: u32 = rgb(72, 82, 96);
 const C_BAR_BG: u32 = rgb(52, 64, 78);
+const C_BTN: u32 = rgb(44, 55, 69);
+const C_BTN_ON: u32 = rgb(26, 88, 116);
 const C_DOT: u32 = rgb(255, 214, 64);
 const C_BONE: u32 = rgb(80, 220, 255);
 /// Colour key of the fake-mouse overlay (transparent around the circle).
@@ -406,23 +383,123 @@ struct Fonts {
     tiny: HFONT,
 }
 
-/// A child button with its position on the scrollable page.
-struct ChildBtn {
-    hwnd: HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
 }
 
-/// Buttons whose caption changes while running.
-const LBL_PAUSE: usize = 0;
-const LBL_POINTER: usize = 1;
-const LBL_CAL: usize = 2;
-const LBL_RESET: usize = 3;
-const LBL_TEST: usize = 4;
-const LBL_GEST0: usize = 5;
-const NUM_LABELS: usize = 10;
+impl Rect {
+    fn new(l: i32, t: i32, r: i32, b: i32) -> Self {
+        Self { l, t, r, b }
+    }
+    fn at(&self, x: i32, y: i32) -> bool {
+        x >= self.l && x < self.r && y >= self.t && y < self.b
+    }
+}
+
+/// A clickable rectangle from the last paint, in page coordinates.
+#[derive(Clone, Copy)]
+struct Hit {
+    id: usize,
+    r: Rect,
+}
+
+/// Positions of everything for the current client size, in page coordinates.
+#[derive(Clone, Copy)]
+struct Layout {
+    page_h: i32,
+    vid: Rect,
+    bars_label_y: i32,
+    bars_y0: i32,
+    bars_x: i32,
+    bars_w: i32,
+    pause: Rect,
+    panel: Rect,
+    px: i32,
+    pw: i32,
+    status: Rect,
+    row_y: i32,
+    gest_y: i32,
+    hint: Rect,
+    exit: Rect,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            page_h: PAGE_H,
+            vid: Rect::default(),
+            bars_label_y: 0,
+            bars_y0: 0,
+            bars_x: 0,
+            bars_w: 0,
+            pause: Rect::default(),
+            panel: Rect::default(),
+            px: 0,
+            pw: 0,
+            status: Rect::default(),
+            row_y: 0,
+            gest_y: 0,
+            hint: Rect::default(),
+            exit: Rect::default(),
+        }
+    }
+}
+
+fn compute_layout(cw: i32, _ch: i32) -> Layout {
+    let cw = cw.max(200);
+    // Keep the right panel visible at any window width: the camera column
+    // shrinks first, then the panel.
+    let panel_w = PANEL_W.min((cw - 2 * MARGIN - GAP - 250).max(250));
+    let left_w = (cw - 2 * MARGIN - GAP - panel_w).max(200);
+    let left_x = MARGIN;
+    let panel_x = left_x + left_w + GAP;
+
+    let vid_h = ((left_w as f32 * 0.75).round() as i32).clamp(150, 480);
+    let vid = Rect::new(left_x, 14, left_x + left_w, 14 + vid_h);
+    let bars_label_y = vid.b + 10;
+    let bars_y0 = bars_label_y + 22;
+    let bars_x = left_x + 122;
+    let bars_w = (left_w - 122 - 56).max(60);
+    let pause_t = bars_y0 + 5 * 18 + 12;
+    let pause = Rect::new(left_x, pause_t, left_x + left_w, pause_t + 30);
+
+    let panel_t = 8;
+    let px = panel_x + 12;
+    let pw = panel_w - 24;
+    let status = Rect::new(px, 68, px + pw, 68 + 60);
+    let row_y = 292;
+    let rows_bottom = row_y + 10 * ROW_H;
+    let gest_label_y = rows_bottom + 16;
+    let gest_y = gest_label_y + 18;
+    let gest_bottom = gest_y + 5 * GEST_ROW_H;
+    let hint = Rect::new(px, gest_bottom + 8, px + pw, gest_bottom + 8 + 38);
+    let exit = Rect::new(px, hint.b + 6, px + pw, hint.b + 36);
+    let panel = Rect::new(panel_x, panel_t, panel_x + panel_w, exit.b + 8);
+    let left_bottom = pause.b + 12;
+    let page_h = panel.b.max(left_bottom) + 8;
+
+    Layout {
+        page_h,
+        vid,
+        bars_label_y,
+        bars_y0,
+        bars_x,
+        bars_w,
+        pause,
+        panel,
+        px,
+        pw,
+        status,
+        row_y,
+        gest_y,
+        hint,
+        exit,
+    }
+}
 
 struct GuiState {
     handle: LiveHandle,
@@ -434,9 +511,11 @@ struct GuiState {
     overlay_shown: bool,
     /// Vertical scroll offset of the page in pixels.
     scroll_y: i32,
-    btns: Vec<ChildBtn>,
-    label_btns: [(HWND, usize); NUM_LABELS],
-    last_labels: [String; NUM_LABELS],
+    page_h: i32,
+    /// Clickable rectangles from the last paint (page coordinates).
+    hits: Vec<Hit>,
+    hover: Option<usize>,
+    mouse: (i32, i32),
 }
 
 static STATE: AtomicPtr<GuiState> = AtomicPtr::new(std::ptr::null_mut());
@@ -515,6 +594,19 @@ unsafe fn draw_text(hdc: HDC, font: HFONT, x: i32, y: i32, s: &str, color: u32) 
     draw_text_rect(hdc, font, rc, s, color, DT_LEFT | DT_SINGLELINE);
 }
 
+/// Draw a clickable button and remember its rectangle for hit testing.
+#[allow(clippy::too_many_arguments)]
+unsafe fn button(
+    hdc: HDC, font: HFONT, id: usize, r: Rect, label: &str, base: u32, hovered: bool, hits: &mut Vec<Hit>,
+) {
+    let col = if hovered { lighten(base, 20) } else { base };
+    fill_round(hdc, r.l, r.t, r.r, r.b, 6, col);
+    outline_round(hdc, r.l, r.t, r.r, r.b, 6, if hovered { C_ACCENT } else { rgb(74, 92, 112) });
+    let rc = RECT { left: r.l + 4, top: r.t, right: r.r - 4, bottom: r.b };
+    draw_text_rect(hdc, font, rc, label, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    hits.push(Hit { id, r });
+}
+
 /// The fake mouse: a ring with a dot in the middle. Its colour shows the state:
 /// grey = control off, green = control on, blue = left button, red = right.
 unsafe fn draw_circle_pointer(hdc: HDC, cx: i32, cy: i32, snap: &Snapshot) {
@@ -562,6 +654,7 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
     if w <= 0 || h <= 0 {
         return;
     }
+    let lay = compute_layout(w, h);
     let mem = CreateCompatibleDC(target);
     let bmp = CreateCompatibleBitmap(target, w, h);
     let old_bmp = SelectObject(mem, bmp);
@@ -572,19 +665,28 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
     SetViewportOrgEx(mem, 0, -st.scroll_y, std::ptr::null_mut());
 
     let snap = st.handle.snapshot();
-    draw_panel(mem, st, &snap);
+    let mut hits: Vec<Hit> = Vec::new();
+    draw_panel(mem, &st.fonts, st.hover, &snap, &lay, &mut hits);
     if snap.test_mode {
-        draw_test_screen(mem, st, &snap);
+        draw_test_screen(mem, &st.fonts, &snap, &lay);
     } else {
-        draw_video(mem, st, &snap);
+        draw_video(mem, &st.fonts, &mut st.flip, &snap, &lay);
     }
-    draw_bars(mem, st, &snap);
+    draw_bars(mem, &st.fonts, &snap, &lay);
+    let pause_label = if snap.paused_video { "Resume video" } else { "Pause video (freeze)" };
+    button(
+        mem, st.fonts.small, ID_PAUSE, lay.pause, pause_label,
+        if snap.paused_video { C_BTN_ON } else { C_BTN }, st.hover == Some(ID_PAUSE), &mut hits,
+    );
 
     SetViewportOrgEx(mem, 0, 0, std::ptr::null_mut());
     BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
     DeleteDC(mem);
+
+    st.hits = hits;
+    st.page_h = lay.page_h;
 }
 
 /// Paint the small always-on-top fake-mouse circle.
@@ -593,8 +695,9 @@ unsafe fn paint_overlay(hdc: HDC, snap: &Snapshot) {
     draw_circle_pointer(hdc, DOT / 2, DOT / 2, snap);
 }
 
-unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
-    fill_rect(hdc, VID_X, VID_Y, VID_X + VID_W, VID_Y + VID_H, rgb(6, 8, 11));
+unsafe fn draw_video(hdc: HDC, fonts: &Fonts, flip: &mut Vec<u8>, snap: &Snapshot, lay: &Layout) {
+    let vid = lay.vid;
+    fill_rect(hdc, vid.l, vid.t, vid.r, vid.b, rgb(6, 8, 11));
 
     if let Some(frame) = &snap.frame {
         let fw = frame.width.max(1) as usize;
@@ -603,21 +706,23 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
         if frame.bgra.len() >= row * fh {
             // Mirror the picture horizontally (like a mirror) so moving your hand
             // right on screen shows the hand moving right in the preview too.
-            st.flip.resize(row * fh, 0);
+            flip.resize(row * fh, 0);
             for y in 0..fh {
                 let src = &frame.bgra[y * row..(y + 1) * row];
-                let dst = &mut st.flip[y * row..(y + 1) * row];
+                let dst = &mut flip[y * row..(y + 1) * row];
                 for x in 0..fw {
                     let s = x * 4;
                     let d = (fw - 1 - x) * 4;
                     dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
                 }
             }
-            let scale = (VID_W as f32 / fw as f32).min(VID_H as f32 / fh as f32);
+            let vw = vid.r - vid.l;
+            let vh = vid.b - vid.t;
+            let scale = (vw as f32 / fw as f32).min(vh as f32 / fh as f32);
             let dw = (fw as f32 * scale).round() as i32;
             let dh = (fh as f32 * scale).round() as i32;
-            let dx = VID_X + (VID_W - dw) / 2;
-            let dy = VID_Y + (VID_H - dh) / 2;
+            let dx = vid.l + (vw - dw) / 2;
+            let dy = vid.t + (vh - dh) / 2;
 
             let bmi = BITMAPINFO {
                 bmi_header: BITMAPINFOHEADER {
@@ -637,7 +742,7 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
             };
             StretchDIBits(
                 hdc, dx, dy, dw, dh, 0, 0, fw as i32, fh as i32,
-                st.flip.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS, SRCCOPY,
+                flip.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS, SRCCOPY,
             );
 
             if snap.hand_valid && !snap.paused_video {
@@ -707,7 +812,7 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
                 let rc = RECT { left: dx + 12, top: dy + dh - 54, right: dx + dw - 12, bottom: dy + dh - 12 };
                 fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, rgb(18, 50, 32));
                 draw_text_rect(
-                    hdc, st.fonts.small,
+                    hdc, fonts.small,
                     RECT { left: rc.left + 10, top: rc.top + 4, right: rc.right - 10, bottom: rc.bottom - 4 },
                     banner, C_TEXT, DT_CENTER | DT_WORDBREAK | DT_VCENTER,
                 );
@@ -718,14 +823,14 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
                 let msg = "Show your hand to the camera";
                 let rc = RECT { left: dx + 20, top: dy + dh - 46, right: dx + dw - 20, bottom: dy + dh - 14 };
                 fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, C_PANEL);
-                draw_text_rect(hdc, st.fonts.small, rc, msg, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                draw_text_rect(hdc, fonts.small, rc, msg, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
             // Error banner over the video.
             if let Some(err) = &snap.error {
-                let rc = RECT { left: VID_X + 12, top: VID_Y + VID_H - 92, right: VID_X + VID_W - 12, bottom: VID_Y + VID_H - 12 };
+                let rc = RECT { left: vid.l + 12, top: vid.b - 92, right: vid.r - 12, bottom: vid.b - 12 };
                 fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, rgb(70, 24, 22));
-                draw_text_rect(hdc, st.fonts.small, RECT { left: rc.left + 10, top: rc.top + 6, right: rc.right - 10, bottom: rc.bottom - 6 }, err, C_TEXT, DT_CENTER | DT_WORDBREAK | DT_VCENTER);
+                draw_text_rect(hdc, fonts.small, RECT { left: rc.left + 10, top: rc.top + 6, right: rc.right - 10, bottom: rc.bottom - 6 }, err, C_TEXT, DT_CENTER | DT_WORDBREAK | DT_VCENTER);
             }
 
             // Corner badge: LIVE (or PAUSED) + fps.
@@ -736,7 +841,7 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
             };
             let rc = RECT { left: dx + 10, top: dy + 10, right: dx + 10 + 128, bottom: dy + 36 };
             fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, if snap.paused_video { rgb(60, 44, 16) } else { rgb(10, 14, 18) });
-            draw_text_rect(hdc, st.fonts.tiny, rc, &badge, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(hdc, fonts.tiny, rc, &badge, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     } else {
         // Loading / error screen.
@@ -745,20 +850,30 @@ unsafe fn draw_video(hdc: HDC, st: &mut GuiState, snap: &Snapshot) {
         } else {
             (format!("{}\n\nPlease wait...", snap.stage), C_TEXT)
         };
-        let rc = RECT { left: VID_X + 40, top: VID_Y + 150, right: VID_X + VID_W - 40, bottom: VID_Y + VID_H - 60 };
-        draw_text_rect(hdc, st.fonts.control, rc, &msg, color, DT_CENTER | DT_WORDBREAK | DT_VCENTER);
+        let rc = RECT {
+            left: vid.l + 40,
+            top: vid.t + (vid.b - vid.t) / 2 - 80,
+            right: vid.r - 40,
+            bottom: vid.t + (vid.b - vid.t) / 2 + 80,
+        };
+        draw_text_rect(hdc, fonts.control, rc, &msg, color, DT_CENTER | DT_WORDBREAK | DT_VCENTER);
+        if let Some(err) = &snap.error {
+            let rc2 = RECT { left: vid.l + 12, top: vid.b - 150, right: vid.r - 12, bottom: vid.b - 12 };
+            draw_text_rect(hdc, fonts.tiny, rc2, err, C_MUTED, DT_CENTER | DT_WORDBREAK | DT_VCENTER);
+        }
     }
 
-    outline_round(hdc, VID_X - 1, VID_Y - 1, VID_X + VID_W + 1, VID_Y + VID_H + 1, 4, C_PANEL2);
+    outline_round(hdc, vid.l - 1, vid.t - 1, vid.r + 1, vid.b + 1, 4, C_PANEL2);
 }
 
 /// Fake desktop for test mode. The real mouse is NOT touched: the drawn circle
 /// shows where the fake pointer is and what the hand would do.
-unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
-    let l = VID_X;
-    let t = VID_Y;
-    let r = VID_X + VID_W;
-    let b = VID_Y + VID_H;
+unsafe fn draw_test_screen(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layout) {
+    let vid = lay.vid;
+    let l = vid.l;
+    let t = vid.t;
+    let r = vid.r;
+    let b = vid.b;
     fill_rect(hdc, l, t, r, b, rgb(22, 28, 36));
 
     // Fake "desktop" rectangle inside the area.
@@ -786,7 +901,7 @@ unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     DeleteObject(pen);
     outline_round(hdc, dl, dt, dr, db, 0, rgb(80, 100, 124));
     draw_text_rect(
-        hdc, st.fonts.tiny,
+        hdc, fonts.tiny,
         RECT { left: dr - 110, top: dt + 4, right: dr - 6, bottom: dt + 18 },
         "fake screen", rgb(110, 130, 150), DT_RIGHT | DT_SINGLELINE,
     );
@@ -797,8 +912,8 @@ unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     let sh = (sc.height.max(2) - 1) as f32;
     let u = ((snap.cursor.x - sc.left as f32) / sw).clamp(0.0, 1.0);
     let v = ((snap.cursor.y - sc.top as f32) / sh).clamp(0.0, 1.0);
-    let cx = dl + 16 + (u * (dr - dl - 32) as f32).round() as i32;
-    let cy = dt + 16 + (v * (db - dt - 32) as f32).round() as i32;
+    let cx = dl + 16 + (u * (dr - dl - 32).max(1) as f32).round() as i32;
+    let cy = dt + 16 + (v * (db - dt - 32).max(1) as f32).round() as i32;
 
     // Rings for a held button.
     let null_br = GetStockObject(NULL_BRUSH);
@@ -818,9 +933,9 @@ unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     draw_circle_pointer(hdc, cx, cy, snap);
 
     // Header.
-    draw_text(hdc, st.fonts.body_bold, l + 12, t + 8, "TEST MODE - FAKE MOUSE (real mouse is not touched)", C_AMBER);
+    draw_text(hdc, fonts.body_bold, l + 12, t + 8, "TEST MODE - FAKE MOUSE (real mouse is not touched)", C_AMBER);
     draw_text(
-        hdc, st.fonts.tiny, l + 12, t + 28,
+        hdc, fonts.tiny, l + 12, t + 28,
         &format!("Fake screen {}x{}   Circle: ({:.0}, {:.0})", sc.width, sc.height, snap.cursor.x, snap.cursor.y),
         C_MUTED,
     );
@@ -835,13 +950,14 @@ unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
                 "Control is OFF. Click the status box on the right to start.".to_string()
             } else {
                 format!(
-                    "Control is OFF. Hold {} for 1 s, or click the status box, to start.",
-                    names.join(" or ")
+                    "Control is OFF. Hold {} for {:.1} s, or click the status box, to start.",
+                    names.join(" or "),
+                    snap.settings.fist_hold_ms as f32 / 1000.0
                 )
             }
         };
         let rc = RECT { left: dl + 20, top: dt + (db - dt) / 2 - 18, right: dr - 20, bottom: dt + (db - dt) / 2 + 18 };
-        draw_text_rect(hdc, st.fonts.small, rc, &msg, C_MUTED, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        draw_text_rect(hdc, fonts.small, rc, &msg, C_MUTED, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
 
     // Bottom strip: button states and last action.
@@ -850,33 +966,34 @@ unsafe fn draw_test_screen(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     let left_col = if snap.left_down { C_ACCENT } else { C_PANEL2 };
     let right_col = if snap.right_down { C_RED } else { C_PANEL2 };
     fill_round(hdc, l + 12, by, l + 82, by + bh, 6, left_col);
-    draw_text_rect(hdc, st.fonts.tiny, RECT { left: l + 12, top: by, right: l + 82, bottom: by + bh }, "LEFT", C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    draw_text_rect(hdc, fonts.tiny, RECT { left: l + 12, top: by, right: l + 82, bottom: by + bh }, "LEFT", C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     fill_round(hdc, l + 88, by, l + 158, by + bh, 6, right_col);
-    draw_text_rect(hdc, st.fonts.tiny, RECT { left: l + 88, top: by, right: l + 158, bottom: by + bh }, "RIGHT", C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    draw_text_rect(hdc, fonts.tiny, RECT { left: l + 88, top: by, right: l + 158, bottom: by + bh }, "RIGHT", C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     draw_text_rect(
-        hdc, st.fonts.small,
+        hdc, fonts.small,
         RECT { left: l + 170, top: by, right: r - 12, bottom: by + bh },
         &format!("Action: {}", snap.last_action), C_TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER,
     );
 
-    outline_round(hdc, VID_X - 1, VID_Y - 1, VID_X + VID_W + 1, VID_Y + VID_H + 1, 4, C_AMBER);
+    outline_round(hdc, vid.l - 1, vid.t - 1, vid.r + 1, vid.b + 1, 4, C_AMBER);
 }
 
-unsafe fn draw_bars(hdc: HDC, st: &GuiState, snap: &Snapshot) {
-    draw_text(hdc, st.fonts.label, VID_X + 4, BARS_LABEL_Y, "GESTURE CONFIDENCE", C_MUTED);
+unsafe fn draw_bars(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layout) {
+    let left = lay.vid.l;
+    draw_text(hdc, fonts.label, left + 4, lay.bars_label_y, "GESTURE CONFIDENCE", C_MUTED);
     let best = if snap.hand_valid {
         (0..5).max_by(|&a, &b| snap.probs[a].partial_cmp(&snap.probs[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0)
     } else {
         255
     };
-    let bx = VID_X + 126;
-    let bw = 420;
+    let bx = lay.bars_x;
+    let bw = lay.bars_w;
     for i in 0..5 {
-        let y = BARS_Y0 + i as i32 * 18;
+        let y = lay.bars_y0 + i as i32 * 18;
         let p = if snap.hand_valid { snap.probs[i].clamp(0.0, 1.0) } else { 0.0 };
         let active = i == best;
         let label_color = if active { C_TEXT } else { C_MUTED };
-        draw_text(hdc, if active { st.fonts.body_bold } else { st.fonts.tiny }, VID_X + 4, y - 1, POSE_NAMES[i], label_color);
+        draw_text(hdc, if active { fonts.body_bold } else { fonts.tiny }, left + 4, y - 1, POSE_NAMES[i], label_color);
         fill_round(hdc, bx, y + 2, bx + bw, y + 13, 5, C_BAR_BG);
         let fill = (p * bw as f32).round() as i32;
         if fill >= 6 {
@@ -884,19 +1001,39 @@ unsafe fn draw_bars(hdc: HDC, st: &GuiState, snap: &Snapshot) {
             fill_round(hdc, bx, y + 2, bx + fill, y + 13, 5, col);
         }
         let pct = if snap.hand_valid { format!("{:.0}%", p * 100.0) } else { "-".to_string() };
-        draw_text(hdc, st.fonts.tiny, bx + bw + 10, y - 1, &pct, label_color);
+        draw_text(hdc, fonts.tiny, bx + bw + 10, y - 1, &pct, label_color);
     }
 }
 
-unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
-    fill_round(hdc, PANEL_L, PANEL_T, PANEL_R, PANEL_B, 10, C_PANEL);
+/// One settings row: label text on the left, '-' and '+' buttons on the right.
+#[allow(clippy::too_many_arguments)]
+unsafe fn stepper_row(
+    hdc: HDC, fonts: &Fonts, hover: Option<usize>, hits: &mut Vec<Hit>,
+    px: i32, pw: i32, y: i32, label: &str,
+    minus_id: usize, plus_id: usize,
+) {
+    draw_text(hdc, fonts.small, px + 2, y + 5, label, C_TEXT);
+    let minus = Rect::new(px + pw - 2 * SMALL_BTN_W - 4, y, px + pw - SMALL_BTN_W - 4, y + ROW_BTN_H);
+    let plus = Rect::new(px + pw - SMALL_BTN_W, y, px + pw, y + ROW_BTN_H);
+    button(hdc, fonts.body_bold, minus_id, minus, "-", C_BTN, hover == Some(minus_id), hits);
+    button(hdc, fonts.body_bold, plus_id, plus, "+", C_BTN, hover == Some(plus_id), hits);
+}
 
-    draw_text(hdc, st.fonts.title, PX, 14, "Mausely Win7", C_TEXT);
-    draw_text(hdc, st.fonts.subtitle, PX + 1, 48, "Hand-gesture mouse  -  camera + AI on your PC", C_MUTED);
+unsafe fn draw_panel(
+    hdc: HDC, fonts: &Fonts, hover: Option<usize>, snap: &Snapshot, lay: &Layout, hits: &mut Vec<Hit>,
+) {
+    let panel = lay.panel;
+    let px = lay.px;
+    let pw = lay.pw;
+    fill_round(hdc, panel.l, panel.t, panel.r, panel.b, 10, C_PANEL);
+
+    draw_text(hdc, fonts.title, px, 14, "Mausely Win7", C_TEXT);
+    draw_text(hdc, fonts.subtitle, px + 1, 46, "Hand-gesture mouse  -  camera + AI on your PC", C_MUTED);
 
     let calibrating = snap.settings.calibrating;
+    let s = &snap.settings;
 
-    // Big status box; it is clickable (see WM_LBUTTONDOWN).
+    // Big status box; it is clickable.
     let (box_color, box_text, box_hint) = if snap.error.is_some() {
         (C_RED, "ERROR", "")
     } else if calibrating {
@@ -916,45 +1053,53 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     } else {
         (C_GRAY, "CONTROL: OFF (paused)", "click here to start")
     };
-    fill_round(hdc, PX, STATUS_Y, PX + PW, STATUS_Y + STATUS_H, 8, box_color);
+    let sr = lay.status;
+    let box_col = if hover == Some(ID_STATUS) { lighten(box_color, 18) } else { box_color };
+    fill_round(hdc, sr.l, sr.t, sr.r, sr.b, 8, box_col);
+    outline_round(hdc, sr.l, sr.t, sr.r, sr.b, 8, lighten(box_color, 40));
+    hits.push(Hit { id: ID_STATUS, r: sr });
     draw_text_rect(
-        hdc, st.fonts.control,
-        RECT { left: PX, top: STATUS_Y, right: PX + PW, bottom: STATUS_Y + 28 },
+        hdc, fonts.control,
+        RECT { left: sr.l, top: sr.t + 2, right: sr.r, bottom: sr.t + 30 },
         box_text, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
     draw_text_rect(
-        hdc, st.fonts.tiny,
-        RECT { left: PX, top: STATUS_Y + 24, right: PX + PW, bottom: STATUS_Y + STATUS_H - 2 },
+        hdc, fonts.tiny,
+        RECT { left: sr.l, top: sr.t + 26, right: sr.r, bottom: sr.t + 44 },
         box_hint, rgb(232, 240, 248), DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
-
-    // Current gesture and its function.
-    draw_text(hdc, st.fonts.label, PX + 1, CUR_LABEL_Y, "CURRENT GESTURE", C_MUTED);
-    draw_text(hdc, st.fonts.gesture, PX, CUR_GESTURE_Y, &gesture_text(snap), gesture_color(snap));
-    draw_text(hdc, st.fonts.tiny, PX + 1, CUR_FUNC_Y, &gesture_func_text(snap), C_MUTED);
-
-    // Hold progress bar (start / pause control).
-    fill_round(hdc, PX, PROGRESS_Y, PX + PW, PROGRESS_Y + 6, 3, C_BAR_BG);
-    let fp = if snap.hand_valid && !calibrating && !snap.paused_video { snap.fist_progress.clamp(0.0, 1.0) } else { 0.0 };
+    // Hold progress bar (starts / stops control) inside the status box.
+    let bar = Rect::new(sr.l + 10, sr.b - 12, sr.r - 10, sr.b - 6);
+    fill_round(hdc, bar.l, bar.t, bar.r, bar.b, 3, rgb(20, 26, 32));
+    let fp = if snap.hand_valid && !calibrating && !snap.paused_video {
+        snap.fist_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if fp > 0.01 {
-        let w = (PW as f32 * fp).round() as i32;
-        if w >= 6 {
-            fill_round(hdc, PX, PROGRESS_Y, PX + w, PROGRESS_Y + 6, 3, if snap.control_on { C_AMBER } else { C_GREEN });
+        let w = ((bar.r - bar.l) as f32 * fp).round() as i32;
+        if w >= 4 {
+            fill_round(hdc, bar.l, bar.t, bar.l + w, bar.b, 3, C_TEXT);
         }
     }
+
+    // Current gesture and its function.
+    draw_text(hdc, fonts.label, px + 1, 134, "CURRENT GESTURE", C_MUTED);
+    draw_text(hdc, fonts.gesture, px, 145, &gesture_text(snap), gesture_color(snap));
+    draw_text(hdc, fonts.tiny, px + 1, 177, &gesture_func_text(snap), C_MUTED);
 
     // Live info.
     let hand_line = if snap.hand_valid { "Hand: detected" } else { "Hand: not detected" };
     let hand_color = if snap.hand_valid { C_GREEN } else { C_MUTED };
-    draw_text(hdc, st.fonts.small, PX + 1, INFO_Y, hand_line, hand_color);
+    draw_text(hdc, fonts.small, px + 1, 196, hand_line, hand_color);
     let pose_prob = if snap.hand_valid { snap.probs.iter().cloned().fold(0.0f32, f32::max) * 100.0 } else { 0.0 };
     draw_text(
-        hdc, st.fonts.small, PX + 1, INFO_Y + INFO_STEP,
+        hdc, fonts.small, px + 1, 196 + 17,
         &format!("Speed: {:.1} fps    Gesture match: {:.0}%", snap.fps, pose_prob),
         C_TEXT,
     );
     draw_text(
-        hdc, st.fonts.small, PX + 1, INFO_Y + 2 * INFO_STEP,
+        hdc, fonts.small, px + 1, 196 + 34,
         &format!("Track: {:.0} ms (palm {:.0} + hand {:.0})", snap.palm_ms + snap.lm_ms, snap.palm_ms, snap.lm_ms),
         C_TEXT,
     );
@@ -965,26 +1110,90 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
     } else {
         (snap.stage.clone(), C_AMBER)
     };
-    draw_text(hdc, st.fonts.small, PX + 1, INFO_Y + 3 * INFO_STEP, &cam_line, cam_color);
+    draw_text(hdc, fonts.small, px + 1, 196 + 51, &cam_line, cam_color);
 
-    fill_rect(hdc, PX, DIV1_Y, PX + PW, DIV1_Y + 1, C_PANEL2);
+    fill_rect(hdc, px, 266, px + pw, 267, C_PANEL2);
 
-    // Settings. The buttons are child windows; the row labels are drawn here.
-    draw_text(hdc, st.fonts.label, PX + 1, SET_LABEL_Y, "SETTINGS", C_ACCENT);
-    let sx = &snap.settings;
-    let row_y = |i: i32| ROW_Y + i * ROW_H;
-    draw_text(hdc, st.fonts.small, PX + 1, row_y(1) + 5, &format!("Stability:   {} / 10", sx.stability), C_TEXT);
-    draw_text(hdc, st.fonts.small, PX + 1, row_y(2) + 5, &format!("Speed limit: {} / 10", sx.speed), C_TEXT);
-    draw_text(hdc, st.fonts.small, PX + 1, row_y(3) + 5, &format!("Dead zone:   {} / 10", sx.deadzone), C_TEXT);
+    // Settings. All buttons are drawn on the page and hit-tested in WM_LBUTTONDOWN.
+    draw_text(hdc, fonts.label, px + 1, 272, "SETTINGS (everything can be changed)", C_ACCENT);
+    let row_y = lay.row_y;
+    let ry = |i: i32| row_y + i * ROW_H;
+    let full = |y: i32| Rect::new(px, y, px + pw, y + ROW_BTN_H);
 
-    fill_rect(hdc, PX, DIV2_Y, PX + PW, DIV2_Y + 1, C_PANEL2);
+    // Row 0: pointer mode.
+    button(
+        hdc, fonts.small, ID_POINTER, full(ry(0)),
+        match s.pointer {
+            PointerMode::IndexTip => "Pointer: INDEX FINGERTIP",
+            PointerMode::Palm => "Pointer: PALM CENTRE",
+        },
+        C_BTN, hover == Some(ID_POINTER), hits,
+    );
+    // Row 1: stability / smoothing.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(1),
+        &format!("Stability (smoothing): {} / 10", s.stability), ID_STAB_MINUS, ID_STAB_PLUS,
+    );
+    // Row 2: speed limit.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(2),
+        &format!("Pointer speed: {} / 10", s.speed), ID_SPEED_MINUS, ID_SPEED_PLUS,
+    );
+    // Row 3: dead zone.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(3),
+        &format!("Dead zone (anti-shake): {} / 10", s.deadzone), ID_DEAD_MINUS, ID_DEAD_PLUS,
+    );
+    // Row 4: hold time of the stop/resume gesture.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(4),
+        &format!("Fist hold to stop: {:.1} s", s.fist_hold_ms as f32 / 1000.0), ID_FIST_MINUS, ID_FIST_PLUS,
+    );
+    // Row 5: scroll speed.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(5),
+        &format!("Scroll speed: {} / 10", s.scroll_speed), ID_SCROLL_MINUS, ID_SCROLL_PLUS,
+    );
+    // Row 6: how far the hand moves before a click becomes a drag.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(6),
+        &format!("Drag start (click hold): {} / 10", s.drag_level), ID_DRAG_MINUS, ID_DRAG_PLUS,
+    );
+    // Row 7: smart scroll separation.
+    button(
+        hdc, fonts.small, ID_SMART, full(ry(7)),
+        &format!("Scroll check (V sign vs pinch): {}", if s.smart_scroll { "ON" } else { "OFF" }),
+        if s.smart_scroll { C_BTN_ON } else { C_BTN }, hover == Some(ID_SMART), hits,
+    );
+    // Row 8: calibration.
+    let cal_label = if calibrating {
+        if snap.cal_first.is_none() { "Set point 1" } else { "Set point 2" }
+    } else {
+        "Calibrate area"
+    };
+    let reset_label = if calibrating { "Cancel" } else { "Reset area" };
+    let half = pw / 2;
+    let cal_rect = Rect::new(px, ry(8), px + half - 2, ry(8) + ROW_BTN_H);
+    let reset_rect = Rect::new(px + half + 2, ry(8), px + pw, ry(8) + ROW_BTN_H);
+    button(hdc, fonts.small, ID_CAL, cal_rect, cal_label, C_BTN, hover == Some(ID_CAL), hits);
+    button(hdc, fonts.small, ID_RESET, reset_rect, reset_label, C_BTN, hover == Some(ID_RESET), hits);
+    // Row 9: test mode.
+    button(
+        hdc, fonts.small, ID_TEST, full(ry(9)),
+        &format!("Test mode (fake mouse circle): {}", if snap.test_mode { "ON" } else { "OFF" }),
+        if snap.test_mode { C_BTN_ON } else { C_BTN }, hover == Some(ID_TEST), hits,
+    );
+
+    let rows_bottom = ry(10);
+    let div2 = rows_bottom + 6;
+    fill_rect(hdc, px, div2, px + pw, div2 + 1, C_PANEL2);
 
     // Every model gesture is listed here. Its button cycles the function it runs.
-    draw_text(hdc, st.fonts.label, PX + 1, GEST_LABEL_Y, "GESTURES (click a button to change its function)", C_ACCENT);
+    draw_text(hdc, fonts.label, px + 1, div2 + 5, "GESTURES - click a button to change its function", C_ACCENT);
     for i in 0..5 {
-        let y = GEST_Y + i as i32 * GEST_H;
+        let y = lay.gest_y + i as i32 * GEST_ROW_H;
         let active = snap.hand_valid && snap.pose.map(|p| p as usize) == Some(i);
-        let off = snap.settings.funcs[i] == Func::Off;
+        let off = s.funcs[i] == Func::Off;
         let col = if active {
             C_TEXT
         } else if off {
@@ -992,21 +1201,31 @@ unsafe fn draw_panel(hdc: HDC, st: &GuiState, snap: &Snapshot) {
         } else {
             C_MUTED
         };
-        draw_text(hdc, if active { st.fonts.body_bold } else { st.fonts.small }, PX + 1, y + 3, POSE_NAMES[i], col);
+        draw_text(hdc, if active { fonts.body_bold } else { fonts.small }, px + 1, y + 4, POSE_NAMES[i], col);
+        let id = ID_GEST_BASE + i;
+        let br = Rect::new(px + pw - GEST_BTN_W, y, px + pw, y + GEST_BTN_H);
+        let on = s.funcs[i] != Func::Off;
+        button(
+            hdc, fonts.small, id, br, FUNC_NAMES[s.funcs[i] as usize],
+            if on { C_BTN_ON } else { C_BTN }, hover == Some(id), hits,
+        );
     }
 
     // Hint / calibration status.
-    let hint = if snap.cal_hint.is_empty() {
-        "Click the status box to start or stop control. Ctrl+Alt+M works everywhere.".to_string()
+    let hint_text = if snap.cal_hint.is_empty() {
+        "Click the status box to start or stop control. Ctrl+Alt+M works everywhere. Mouse wheel or the scroll bar shows everything."
+            .to_string()
     } else {
         snap.cal_hint.clone()
     };
     let hint_color = if calibrating { C_AMBER } else { C_MUTED };
     draw_text_rect(
-        hdc, st.fonts.tiny,
-        RECT { left: PX + 1, top: HINT_Y, right: PX + PW, bottom: HINT_Y + 32 },
-        &hint, hint_color, DT_LEFT | DT_WORDBREAK,
+        hdc, fonts.tiny,
+        RECT { left: px + 1, top: lay.hint.t, right: px + pw, bottom: lay.hint.b },
+        &hint_text, hint_color, DT_LEFT | DT_WORDBREAK,
     );
+
+    button(hdc, fonts.body_bold, ID_EXIT, lay.exit, "Exit", C_BTN, hover == Some(ID_EXIT), hits);
 }
 
 /// Gesture name shown in the panel.
@@ -1067,43 +1286,55 @@ fn toggle_gesture_names(snap: &Snapshot) -> Vec<&'static str> {
 
 // ------------------------------------------------------------------ scroll
 
-unsafe fn update_scroll(hwnd: HWND, st: &mut GuiState) {
+unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
     let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     GetClientRect(hwnd, &mut cr);
-    let ch = (cr.bottom - cr.top).max(1);
-    let max_scroll = (PAGE_H - ch).max(0);
-    if st.scroll_y > max_scroll {
-        st.scroll_y = max_scroll;
-    }
-    if st.scroll_y < 0 {
-        st.scroll_y = 0;
-    }
+    ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1))
+}
+
+unsafe fn sync_scrollbar(hwnd: HWND, st: &GuiState, ch: i32) {
     let si = SCROLLINFO {
         cb_size: std::mem::size_of::<SCROLLINFO>() as u32,
         f_mask: SIF_RANGE | SIF_PAGE | SIF_POS,
         n_min: 0,
-        n_max: (PAGE_H - 1).max(0),
-        n_page: ch as u32,
+        n_max: (st.page_h - 1).max(0),
+        n_page: ch.max(1) as u32,
         n_pos: st.scroll_y,
         n_track_pos: 0,
     };
     SetScrollInfo(hwnd, SB_VERT, &si, 1);
 }
 
-unsafe fn scroll_children(st: &mut GuiState) {
-    for b in st.btns.iter() {
-        SetWindowPos(b.hwnd, std::ptr::null_mut(), b.x, b.y - st.scroll_y, b.w, b.h, SWP_NOZORDER | SWP_NOACTIVATE);
+unsafe fn on_layout_changed(hwnd: HWND, st: &mut GuiState) {
+    let (cw, ch) = client_size(hwnd);
+    let lay = compute_layout(cw, ch);
+    st.page_h = lay.page_h;
+    let max_scroll = (st.page_h - ch).max(0);
+    st.scroll_y = st.scroll_y.clamp(0, max_scroll);
+    sync_scrollbar(hwnd, st, ch);
+}
+
+unsafe fn update_hover(hwnd: HWND, st: &mut GuiState) {
+    let py = st.mouse.1 + st.scroll_y;
+    let mut hv = None;
+    for h in st.hits.iter().rev() {
+        if h.r.at(st.mouse.0, py) {
+            hv = Some(h.id);
+            break;
+        }
+    }
+    if hv != st.hover {
+        st.hover = hv;
+        InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
 
 unsafe fn set_scroll(hwnd: HWND, st: &mut GuiState, y: i32) {
-    let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    GetClientRect(hwnd, &mut cr);
-    let ch = (cr.bottom - cr.top).max(1);
-    let max_scroll = (PAGE_H - ch).max(0);
+    let (_cw, ch) = client_size(hwnd);
+    let max_scroll = (st.page_h - ch).max(0);
     st.scroll_y = y.clamp(0, max_scroll);
-    update_scroll(hwnd, st);
-    scroll_children(st);
+    sync_scrollbar(hwnd, st, ch);
+    update_hover(hwnd, st);
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
@@ -1158,8 +1389,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_SIZE => {
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
-                update_scroll(hwnd, st);
-                scroll_children(st);
+                on_layout_changed(hwnd, st);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
@@ -1167,16 +1397,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_VSCROLL => {
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
-                let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                GetClientRect(hwnd, &mut cr);
-                let page = (cr.bottom - cr.top).max(1);
+                let (_cw, ch) = client_size(hwnd);
                 let code = (wp & 0xFFFF) as u32;
                 let mut new_y = st.scroll_y;
                 match code {
                     SB_LINEUP => new_y -= 48,
                     SB_LINEDOWN => new_y += 48,
-                    SB_PAGEUP => new_y -= page - 48,
-                    SB_PAGEDOWN => new_y += page - 48,
+                    SB_PAGEUP => new_y -= (ch - 48).max(32),
+                    SB_PAGEDOWN => new_y += (ch - 48).max(32),
                     SB_THUMBTRACK | SB_THUMBPOSITION => {
                         let mut si: SCROLLINFO = std::mem::zeroed();
                         si.cb_size = std::mem::size_of::<SCROLLINFO>() as u32;
@@ -1186,7 +1414,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         }
                     }
                     SB_TOP => new_y = 0,
-                    SB_BOTTOM => new_y = PAGE_H,
+                    SB_BOTTOM => new_y = st.page_h,
                     _ => {}
                 }
                 set_scroll(hwnd, st, new_y);
@@ -1196,9 +1424,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEWHEEL => {
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
-                let delta = (wp >> 16) as u16 as i16 as i32;
+                let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
                 if delta != 0 {
-                    set_scroll(hwnd, st, st.scroll_y - delta.signum() * 48);
+                    let steps = if delta > 0 { (delta / 120).max(1) } else { (delta / 120).min(-1) };
+                    set_scroll(hwnd, st, st.scroll_y - steps * 60);
                 }
             }
             0
@@ -1207,15 +1436,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
                 let mx = (lp & 0xFFFF) as i16 as i32;
-                let my = ((lp >> 16) & 0xFFFF) as i16 as i32 + st.scroll_y;
-                // The big status box works like a button.
-                if mx >= PX && mx < PX + PW && my >= STATUS_Y && my < STATUS_Y + STATUS_H {
-                    let snap = st.handle.snapshot();
-                    if snap.paused_video {
-                        st.handle.set_paused(false);
-                    } else {
-                        st.handle.request_toggle();
+                let my = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let py = my + st.scroll_y;
+                let mut chosen = None;
+                for h in st.hits.iter().rev() {
+                    if h.r.at(mx, py) {
+                        chosen = Some(h.id);
+                        break;
                     }
+                }
+                if let Some(id) = chosen {
+                    handle_command(st, hwnd, id);
                 }
             }
             0
@@ -1224,15 +1455,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
                 let snap = st.handle.snapshot();
-                let labels = button_labels(&snap);
-                for i in 0..NUM_LABELS {
-                    let (btn, _) = st.label_btns[i];
-                    if !btn.is_null() && st.last_labels[i] != labels[i] {
-                        st.last_labels[i] = labels[i].clone();
-                        let w = to_wide(&labels[i]);
-                        SetWindowTextW(btn, w.as_ptr());
-                    }
-                }
                 // Fake-mouse circle: follows the fake pointer in test mode.
                 if !st.overlay.is_null() {
                     if snap.test_mode {
@@ -1247,6 +1469,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         st.overlay_shown = false;
                     }
                 }
+                // Keep the hover highlight correct under the real mouse cursor.
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut pt) != 0 {
+                    ScreenToClient(hwnd, &mut pt);
+                    st.mouse = (pt.x, pt.y);
+                    update_hover(hwnd, st);
+                }
                 let fg = GetForegroundWindow() == hwnd;
                 let down = fg && (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0;
                 if down && !st.last_esc {
@@ -1255,14 +1484,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 st.last_esc = down;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-            0
-        }
-        WM_COMMAND => {
-            let id = wp & 0xFFFF;
-            if !st_ptr.is_null() {
-                let st = &mut *st_ptr;
-                handle_command(st, hwnd, id);
             }
             0
         }
@@ -1292,36 +1513,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-/// Captions for the buttons whose text changes: pause, pointer, calibrate,
-/// reset, test mode and the five gesture-function buttons.
-fn button_labels(snap: &Snapshot) -> [String; NUM_LABELS] {
-    let s = &snap.settings;
-    let mut out: [String; NUM_LABELS] = Default::default();
-    out[LBL_PAUSE] = if snap.paused_video { "Resume video" } else { "Pause video (freeze)" }.to_string();
-    out[LBL_POINTER] = match s.pointer {
-        PointerMode::IndexTip => "Pointer: INDEX FINGERTIP",
-        PointerMode::Palm => "Pointer: PALM CENTRE",
-    }
-    .to_string();
-    out[LBL_CAL] = if s.calibrating {
-        if snap.cal_first.is_none() { "Set point 1" } else { "Set point 2" }
-    } else {
-        "Calibrate area"
-    }
-    .to_string();
-    out[LBL_RESET] = if s.calibrating { "Cancel" } else { "Reset area" }.to_string();
-    out[LBL_TEST] = if snap.test_mode {
-        "Test mode: ON (fake mouse circle)"
-    } else {
-        "Test mode: OFF (fake mouse circle)"
-    }
-    .to_string();
-    for i in 0..5 {
-        out[LBL_GEST0 + i] = FUNC_NAMES[s.funcs[i] as usize].to_string();
-    }
-    out
-}
-
 /// A settings button or mode button was clicked.
 unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
     if id >= ID_GEST_BASE && id < ID_GEST_BASE + 5 {
@@ -1335,6 +1526,13 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
     let snap = st.handle.snapshot();
     let mut s = snap.settings.clone();
     match id {
+        ID_STATUS => {
+            if snap.paused_video {
+                st.handle.set_paused(false);
+            } else {
+                st.handle.request_toggle();
+            }
+        }
         ID_EXIT => {
             DestroyWindow(hwnd);
         }
@@ -1361,6 +1559,28 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
         ID_DEAD_MINUS | ID_DEAD_PLUS => {
             if id == ID_DEAD_MINUS { s.deadzone = s.deadzone.saturating_sub(1); }
             else { s.deadzone = (s.deadzone + 1).min(10); }
+            st.handle.update_settings(s);
+        }
+        ID_FIST_MINUS | ID_FIST_PLUS => {
+            if id == ID_FIST_MINUS {
+                s.fist_hold_ms = s.fist_hold_ms.saturating_sub(100).max(200);
+            } else {
+                s.fist_hold_ms = (s.fist_hold_ms + 100).min(3000);
+            }
+            st.handle.update_settings(s);
+        }
+        ID_SCROLL_MINUS | ID_SCROLL_PLUS => {
+            if id == ID_SCROLL_MINUS { s.scroll_speed = s.scroll_speed.saturating_sub(1).max(1); }
+            else { s.scroll_speed = (s.scroll_speed + 1).min(10); }
+            st.handle.update_settings(s);
+        }
+        ID_DRAG_MINUS | ID_DRAG_PLUS => {
+            if id == ID_DRAG_MINUS { s.drag_level = s.drag_level.saturating_sub(1).max(1); }
+            else { s.drag_level = (s.drag_level + 1).min(10); }
+            st.handle.update_settings(s);
+        }
+        ID_SMART => {
+            s.smart_scroll = !s.smart_scroll;
             st.handle.update_settings(s);
         }
         ID_CAL => {
@@ -1392,34 +1612,6 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
         }
         _ => {}
     }
-}
-
-unsafe fn make_button(
-    parent: HWND, class_name: &[u16], label: &str, id: usize,
-    x: i32, y: i32, w: i32, h: i32, hinst: HINSTANCE, font: HFONT,
-) -> HWND {
-    let text = to_wide(label);
-    let hwnd = CreateWindowExW(
-        0, class_name.as_ptr(), text.as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        x, y, w, h, parent, id as usize as HMENU, hinst, std::ptr::null_mut(),
-    );
-    SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-    hwnd
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn add_button(
-    parent: HWND, class_name: &[u16], label: &str, id: usize, lbl: Option<usize>,
-    x: i32, y: i32, w: i32, h: i32, hinst: HINSTANCE, font: HFONT,
-    btns: &mut Vec<ChildBtn>, label_btns: &mut [(HWND, usize); NUM_LABELS],
-) -> HWND {
-    let child = make_button(parent, class_name, label, id, x, y, w, h, hinst, font);
-    btns.push(ChildBtn { hwnd: child, x, y, w, h });
-    if let Some(l) = lbl {
-        label_btns[l] = (child, l);
-    }
-    child
 }
 
 /// Open the GUI window and run the message loop until the user closes it.
@@ -1463,9 +1655,10 @@ pub fn run(models: &Path, camera_index: usize) {
         };
         RegisterClassExW(&oclass);
 
-        // Resizable, with scroll bar: the page is taller than some screens.
+        // Resizable, with a vertical scroll bar: the page can be taller than
+        // the screen (more settings can be added without hiding anything).
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX
-            | WS_MAXIMIZEBOX | WS_CLIPCHILDREN | WS_VSCROLL;
+            | WS_MAXIMIZEBOX | WS_VSCROLL;
 
         // Start with a window that fits the desktop work area, so nothing is
         // cut off below the task bar on small screens.
@@ -1518,36 +1711,6 @@ pub fn run(models: &Path, camera_index: usize) {
             SetLayeredWindowAttributes(overlay, C_KEY, 255, LWA_COLORKEY);
         }
 
-        let button_class = to_wide("BUTTON");
-        let bc = &button_class;
-        let mut btns: Vec<ChildBtn> = Vec::new();
-        let mut label_btns: [(HWND, usize); NUM_LABELS] = [(std::ptr::null_mut(), 0); NUM_LABELS];
-
-        // Under the video: pause the camera and the preview.
-        add_button(hwnd, bc, "Pause video (freeze)", ID_PAUSE, Some(LBL_PAUSE), PAUSE_X, PAUSE_Y, PAUSE_W, PAUSE_H, hinst, fonts.small, &mut btns, &mut label_btns);
-
-        // Settings rows.
-        let ry = |i: i32| ROW_Y + i * ROW_H;
-        add_button(hwnd, bc, "Pointer: INDEX FINGERTIP", ID_POINTER, Some(LBL_POINTER), PX, ry(0), BTN_FULL_W, ROW_BTN_H, hinst, fonts.small, &mut btns, &mut label_btns);
-        let bx_minus = PX + ROW_SMALL_DX;
-        let bx_plus = PX + ROW_PLUS_DX;
-        add_button(hwnd, bc, "-", ID_STAB_MINUS, None, bx_minus, ry(1), ROW_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "+", ID_STAB_PLUS, None, bx_plus, ry(1), ROW_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "-", ID_SPEED_MINUS, None, bx_minus, ry(2), ROW_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "+", ID_SPEED_PLUS, None, bx_plus, ry(2), ROW_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "-", ID_DEAD_MINUS, None, bx_minus, ry(3), ROW_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "+", ID_DEAD_PLUS, None, bx_plus, ry(3), ROW_SMALL_W, ROW_BTN_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "Calibrate area", ID_CAL, Some(LBL_CAL), PX, ry(4), BTN_HALF_W, ROW_BTN_H, hinst, fonts.small, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "Reset area", ID_RESET, Some(LBL_RESET), PX + BTN_HALF_W + 4, ry(4), BTN_FULL_W - BTN_HALF_W - 4, ROW_BTN_H, hinst, fonts.small, &mut btns, &mut label_btns);
-        add_button(hwnd, bc, "Test mode: OFF (fake mouse circle)", ID_TEST, Some(LBL_TEST), PX, ry(5), BTN_FULL_W, ROW_BTN_H, hinst, fonts.small, &mut btns, &mut label_btns);
-
-        // One button per model gesture; each click changes the function it runs.
-        for i in 0..5 {
-            let id = ID_GEST_BASE + i;
-            add_button(hwnd, bc, FUNC_NAMES[i], id, Some(LBL_GEST0 + i), PX + GEST_BTN_DX, GEST_Y + i as i32 * GEST_H, GEST_BTN_W, GEST_BTN_H, hinst, fonts.small, &mut btns, &mut label_btns);
-        }
-        add_button(hwnd, bc, "Exit", ID_EXIT, None, PX, EXIT_Y, BTN_FULL_W, EXIT_H, hinst, fonts.body_bold, &mut btns, &mut label_btns);
-
         let mut state = Box::new(GuiState {
             handle,
             fonts,
@@ -1556,13 +1719,14 @@ pub fn run(models: &Path, camera_index: usize) {
             overlay,
             overlay_shown: false,
             scroll_y: 0,
-            btns,
-            label_btns,
-            last_labels: Default::default(),
+            page_h: PAGE_H,
+            hits: Vec::new(),
+            hover: None,
+            mouse: (-1, -1),
         });
         STATE.store(&mut *state as *mut GuiState, Ordering::SeqCst);
 
-        update_scroll(hwnd, &mut *state);
+        on_layout_changed(hwnd, &mut *state);
         SetTimer(hwnd, 1, 40, std::ptr::null_mut());
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);

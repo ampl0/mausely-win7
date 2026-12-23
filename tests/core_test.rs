@@ -172,3 +172,89 @@ fn remapped_gesture_runs_assigned_function() {
     assert_eq!(e.func(), Some(Func::LeftClick));
     assert!(e.enabled(), "a click gesture must not toggle control");
 }
+
+#[test]
+fn settings_tuning_round_trip() {
+    use mausely_core::settings::Settings;
+    let mut s = Settings::default();
+    s.fist_hold_ms = 1500;
+    s.scroll_speed = 8;
+    s.drag_level = 9;
+    s.smart_scroll = false;
+    let back = Settings::from_ini(&s.to_ini());
+    assert_eq!(back.fist_hold_ms, 1500);
+    assert_eq!(back.scroll_speed, 8);
+    assert_eq!(back.drag_level, 9);
+    assert!(!back.smart_scroll);
+    let cfg = back.gesture_config(500_000);
+    assert_eq!(cfg.fist_hold_us, 1_500_000);
+    assert!((cfg.scroll_gain - 8.0 / 80.0).abs() < 1e-6);
+    assert!((cfg.drag_threshold_px - 46.0).abs() < 1e-4);
+    let wild = Settings::from_ini("fist_hold_ms=10\nscroll_speed=99\ndrag_level=0\n");
+    assert_eq!(wild.fist_hold_ms, 200);
+    assert_eq!(wild.scroll_speed, 10);
+    assert_eq!(wild.drag_level, 1);
+}
+
+#[test]
+fn scroll_emits_whole_wheel_notches() {
+    use mausely_core::gesture::{EngineInput, Func, GestureEngine, WHEEL_DELTA};
+    use mausely_core::mouse::MouseActionType;
+    let mut e = GestureEngine::new();
+    let mut out = Vec::new();
+    e.set_enabled(true, &mut out);
+    let open = |t, y| EngineInput {
+        time_us: t, hand_present: true, probs: [0.97, 0.01, 0.01, 0.005, 0.005], cursor: Vec2::new(500.0, y),
+    };
+    e.update(&open(0, 400.0));
+    e.update(&open(33_000, 400.0));
+    let scroll = |t, y| EngineInput {
+        time_us: t, hand_present: true, probs: [0.01, 0.01, 0.01, 0.96, 0.01], cursor: Vec2::new(500.0, y),
+    };
+    let mut wheel = Vec::new();
+    let mut y = 400.0f32;
+    for i in 0..30 {
+        y -= 4.0; // move the hand up
+        let o = e.update(&scroll(66_000 + i * 33_000, y));
+        for a in &o.actions {
+            if a.kind == MouseActionType::Wheel {
+                wheel.push(a.amount);
+            }
+        }
+    }
+    assert_eq!(e.func(), Some(Func::Scroll));
+    assert!(!wheel.is_empty(), "no wheel events");
+    for w in &wheel {
+        assert_eq!(*w % WHEEL_DELTA as i32, 0, "wheel delta {w} is not a whole notch");
+        assert!(*w > 0, "moving the hand up must scroll up");
+    }
+}
+
+#[test]
+fn smart_scroll_separates_v_sign_from_pinch_middle() {
+    use mausely_core::gesture::{refine_scroll_pinch, Pose};
+    use mausely_core::geometry::{Landmarks, Vec3};
+    fn top(p: &[f32; 5]) -> usize {
+        (0..5).max_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap()).unwrap()
+    }
+    let mut world: Landmarks = [Vec3::default(); 21];
+    world[0] = Vec3::new(0.0, 0.0, 0.0); // wrist
+    world[9] = Vec3::new(0.0, 0.08, 0.0); // index knuckle: palm size = 0.08
+    // Pinch middle: thumb tip touches the middle fingertip, but the model says SCROLL.
+    world[4] = Vec3::new(0.02, 0.06, 0.0);
+    world[12] = Vec3::new(0.025, 0.06, 0.0);
+    let mut p = [0.02f32, 0.02, 0.02, 0.90, 0.04];
+    assert!(refine_scroll_pinch(&mut p, &world));
+    assert_eq!(top(&p), Pose::PinchMiddle as usize);
+    // V sign: thumb stays away from the middle fingertip, but the model says PINCH MIDDLE.
+    world[4] = Vec3::new(0.03, 0.02, 0.0);
+    world[12] = Vec3::new(0.02, 0.18, 0.0);
+    let mut p = [0.02f32, 0.02, 0.90, 0.02, 0.04];
+    assert!(refine_scroll_pinch(&mut p, &world));
+    assert_eq!(top(&p), Pose::Scroll as usize);
+    // Other gestures are not touched.
+    let mut p = [0.95f32, 0.01, 0.01, 0.01, 0.02];
+    let before = p;
+    assert!(!refine_scroll_pinch(&mut p, &world));
+    assert_eq!(p, before);
+}
