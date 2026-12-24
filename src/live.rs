@@ -15,7 +15,7 @@ use mausely_core::geometry::{Landmarks, Vec2};
 use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose, MODEL_POSES, NUM_POSES};
 use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
 use mausely_core::settings::{self, PointerMode, Settings};
-use mausely_core::smoother::OneEuroFilter;
+use mausely_core::smoother::{OneEuroFilter, Stabilizer};
 use mausely_core::tap::TapClicker;
 use mausely_core::vision::{Frame, HandTracker, TrackerTimes};
 use mausely_core::win7;
@@ -233,6 +233,11 @@ pub fn spawn(models: PathBuf, camera_index: usize, console: bool) -> LiveHandle 
     LiveHandle { shared, join: Some(join) }
 }
 
+/// Hold radius (screen pixels) for the tremor hold: dead zone plus a small margin.
+fn still_radius_px(s: &Settings) -> f32 {
+    s.deadzone_px().max(4.0) + 2.0
+}
+
 fn set_stage(shared: &Shared, stage: &str) {
     if let Ok(mut s) = shared.state.lock() {
         s.stage = stage.to_string();
@@ -294,6 +299,8 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     let mut smooth = OneEuroFilter::new(1.0, 0.08, 1.0);
     let (mc, bt) = cur.smooth_params();
     smooth.set_params(mc, bt);
+    // Hold radius for the tremor hold: dead zone plus a small margin.
+    let mut stab = Stabilizer::new(still_radius_px(&cur));
     let mut mapper = CursorMapper::new(cur.region, true, screen);
     let mut times = TrackerTimes::default();
     let control_points = [0usize, 5, 9, 13, 17];
@@ -303,6 +310,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     let mut last_t = 0i64;
     let mut frames = 0u64;
     let mut hotkey_was_down = false;
+    let mut last_engine_clicked = false;
     let mut last_err: Option<String> = None;
     let mut cursor = Vec2::new(screen.width as f32 * 0.5, screen.height as f32 * 0.5);
     let mut had_hand = false;
@@ -326,6 +334,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             engine.set_config(cur.gesture_config(dbl_us));
             let (c, b) = cur.smooth_params();
             smooth.set_params(c, b);
+            stab.set_params(still_radius_px(&cur));
             mapper = CursorMapper::new(cur.region, true, screen);
             if want_test != test_mode {
                 // Stop the gesture engine and release every real button.
@@ -510,18 +519,23 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 let target = mapper.to_screen(raw);
                 if !had_hand {
                     smooth.reset();
+                    stab.reset();
                     let _ = smooth.filter(target, dt_s as f64);
                 }
                 let filtered = smooth.filter(target, dt_s as f64);
-                let next = cur.step_cursor(cursor, filtered, dt_s);
+                // Tremor hold: no pointer motion while the hand shakes on one spot.
+                let steady = stab.update(filtered);
+                let next = cur.step_cursor(cursor, steady, dt_s);
                 let want = (target - cursor).len();
                 speed_limited = want > 4.0 && (next - cursor).len() < want * 0.75;
                 cursor = next;
             } else {
                 smooth.reset();
+                stab.reset();
             }
         } else {
             smooth.reset();
+            stab.reset();
             speed_limited = false;
         }
         had_hand = hand_valid;
@@ -570,23 +584,38 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             }
         }
 
-        let eo = engine.update(&EngineInput {
-            time_us: now_us,
-            hand_present: hand_valid && !calibrating,
-            probs: engine_probs,
-            cursor,
-        });
         // Tap click: dip the index finger to click (hold the dip to drag).
         // A click from the gesture engine (pinch, dwell, ...) cancels the tap.
-        let engine_clicked = eo.actions.iter().any(|a| {
-            matches!(a.kind, MouseActionType::LeftDown | MouseActionType::LeftUp)
-        });
+        // It runs before the engine so the pointer can wait on the dip spot
+        // and the click lands where the pointer was, not where the finger went.
         let tap_allow = cur.tap_click
             && engine.enabled()
             && !calibrating
             && hand_valid
             && (matches!(engine.func(), Some(Func::Move)) || tap_clicker.curled());
-        let tap_out = tap_clicker.update(now_us, index_ratio, tap_allow, engine_clicked);
+        let tap_out = tap_clicker.update(now_us, index_ratio, tap_allow, last_engine_clicked, cursor);
+        let mut tap_frozen = false;
+        if let Some(fp) = tap_out.freeze {
+            // Hold the pointer: the dip must not drag the cursor off the target.
+            cursor = fp;
+            smooth.reset();
+            stab.reset();
+            tap_frozen = true;
+        }
+        let mut eo = engine.update(&EngineInput {
+            time_us: now_us,
+            hand_present: hand_valid && !calibrating,
+            probs: engine_probs,
+            cursor,
+        });
+        if tap_frozen || tap_clicker.curled() || tap_clicker.dragging() {
+            // A held dip is a drag, not a dwell click.
+            engine.clear_dwell();
+            eo.dwell_progress = 0.0;
+        }
+        last_engine_clicked = eo.actions.iter().any(|a| {
+            matches!(a.kind, MouseActionType::LeftDown | MouseActionType::LeftUp)
+        });
         let mut actions = eo.actions.clone();
         actions.extend(tap_out.actions.iter().cloned());
         if test_mode {

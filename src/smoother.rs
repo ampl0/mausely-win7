@@ -42,3 +42,61 @@ impl OneEuroFilter {
         Vec2::new(self.x.0 as f32, self.x.1 as f32)
     }
 }
+
+/// Tremor hold after the One Euro filter. The pointer moves freely while the
+/// hand moves, then stays on one spot while the hand shakes inside `still_px`.
+/// This stops the last few pixels of shake and keeps a click on its target.
+/// When the hand leaves the spot, the pointer moves again at once.
+#[derive(Clone, Debug)]
+pub struct Stabilizer {
+    still_px: f32,
+    init: bool,
+    hold: Vec2,
+}
+
+impl Stabilizer {
+    pub fn new(still_px: f32) -> Self {
+        Self { still_px: still_px.max(0.0), init: false, hold: Vec2::default() }
+    }
+    pub fn set_params(&mut self, still_px: f32) {
+        self.still_px = still_px.max(0.0);
+    }
+    pub fn reset(&mut self) { self.init = false; }
+    /// One frame. `p` is the filtered pointer in screen pixels.
+    pub fn update(&mut self, p: Vec2) -> Vec2 {
+        if !self.init {
+            self.init = true;
+            self.hold = p;
+            return p;
+        }
+        if (p - self.hold).len() <= self.still_px {
+            return self.hold;
+        }
+        self.hold = p;
+        p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stabilizer_holds_inside_radius_and_follows_outside() {
+        let mut s = Stabilizer::new(6.0);
+        let p = Vec2::new(100.0, 100.0);
+        assert_eq!(s.update(p), p);
+        // Shake of 5 px stays on the hold point.
+        for i in 0..20 {
+            let d = if i % 2 == 0 { 5.0 } else { -5.0 };
+            assert_eq!(s.update(Vec2::new(100.0 + d, 100.0)), p);
+        }
+        // A real move leaves the radius and is followed.
+        let q = Vec2::new(110.0, 100.0);
+        assert_eq!(s.update(q), q);
+        // Reset starts fresh.
+        s.reset();
+        let r = Vec2::new(0.0, 0.0);
+        assert_eq!(s.update(r), r);
+    }
+}

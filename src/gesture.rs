@@ -273,6 +273,12 @@ impl GestureEngine {
         self.dwell_armed = true;
         self.dwell_anchor = Vec2::default();
     }
+    /// Clear the dwell countdown without arming changes (for example while a
+    /// tap dip is in progress, which must not turn into a dwell click).
+    pub fn clear_dwell(&mut self) {
+        self.dwell_started = false;
+        self.dwell_start_us = 0;
+    }
     pub fn set_config(&mut self, c: GestureConfig) { self.cfg = c; }
     pub fn config(&self) -> GestureConfig { self.cfg }
     pub fn set_enabled(&mut self, on: bool, out: &mut MouseActions) {

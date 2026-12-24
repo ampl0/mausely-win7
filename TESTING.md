@@ -166,3 +166,30 @@ Verified on Linux (this VM, no webcam, no Windows):
 Not verified here:
 - Windows 7 build of the new code (see build section) and running the GUI
   on Windows (tap/dwell click on a real webcam, new rows, 11 gesture list).
+
+## Steady pointer and steady tap (this round)
+
+Changes:
+- `src/smoother.rs`: new `Stabilizer` (tremor hold). It holds the pointer on
+  one spot while the filtered position shakes inside `still_px` (dead zone
+  + 2 px, 8 px at the default dead zone 3), and follows at once outside it.
+  Unit test: shake of 5 px stays on the hold point, a move to 10 px follows.
+- `src/tap.rs`: `update` takes the pointer position and returns `freeze`
+  (the spot where the dip started) while the dip is held and not a drag.
+  Unit tests check the freeze is set during a dip, cleared on release, and
+  cleared when the dip becomes a drag.
+- `src/gesture.rs`: `clear_dwell()` clears the dwell countdown. A held dip
+  is a drag, so it must not also fire a dwell click.
+- `src/live.rs`: stabilizer after the One Euro filter (reset with the filter
+  when the hand is lost); tap click runs before the gesture engine so the
+  frozen pointer is what the engine and the click use; `last_engine_clicked`
+  from the previous frame cancels the tap as before.
+
+Verified on Linux (this VM, no webcam, no Windows):
+- `cargo test --offline`: unit tests in `smoother` (1), `tap` (4),
+  `geometric` (3), `gesture_net` (1) and 14 integration tests pass.
+- Windows 7 EXEs rebuilt with `./build-win7.sh`; PE check unchanged.
+
+Not verified here:
+- Real feel of the tremor hold and tap freeze on a Windows 7 webcam (shake
+  amplitude at the dead zone value, tap hold to drag).

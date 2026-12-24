@@ -78,6 +78,19 @@ You do not have to pinch to click:
 Both click helpers can be turned OFF in the settings; pinch clicks keep
 working as before.
 
+### Steady pointer and steady click
+
+- **Tremor hold**: after the One Euro filter, the pointer moves freely while
+the hand moves, then stays on one spot while the hand shakes inside a small
+circle (dead zone + 2 px). Small shake does not move the pointer any more.
+Leave the circle and the pointer follows again at once.
+- **Tap click keeps its target**: while the index finger is dipped and not yet
+a drag, the pointer waits on the spot where the dip started. The dip of the
+finger no longer drags the cursor off the target, so the click lands where
+you aimed. A held dip (drag) frees the pointer again.
+- **Dwell click does not mix with a dip**: a held dip is a drag, so the dwell
+countdown is cleared while the finger is dipped.
+
 ### More gestures than the 5 model classes
 
 The AI model has 5 classes. Six more classic signs are detected from the 21
@@ -154,6 +167,9 @@ block the mouse) and never appears outside test mode.
   rock, call me, three, four. Zero inference cost; only used when assigned.
 - **Tap click** (`src/tap.rs`) and **dwell click** (`src/gesture.rs`): left
   click without a pinch (index finger dip, or rest the pointer still).
+  The pointer waits on the dip spot, so the click stays on the target.
+- **Tremor hold** (`Stabilizer` in `src/smoother.rs`): holds the pointer on
+  one spot while the hand shakes inside the dead zone + 2 px.
   Gesture ideas checked from open GitHub projects: alexandriax/pawvis,
   Gymnott1/airmouse, L-ubu/Skeleton_Engine, Khansuhai/hand-gesture-control.
 - **Media Foundation** SourceReader for the camera (RGB32).

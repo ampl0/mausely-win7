@@ -11,6 +11,7 @@
 //! while the pointer is in Move mode, and must tell us when another gesture
 //! (for example a pinch) already clicked on this frame.
 
+use crate::geometry::Vec2;
 use crate::mouse::{MouseAction, MouseActionType};
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +37,9 @@ pub struct TapOutput {
     pub actions: Vec<MouseAction>,
     pub curled: bool,
     pub tapped: bool,
+    /// While a dip waits for release, the pointer must stay on this spot, so
+    /// the dip of the finger does not drag the cursor off the target.
+    pub freeze: Option<Vec2>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +48,7 @@ pub struct TapClicker {
     curled: bool,
     down_us: i64,
     dragging: bool,
+    dip_pos: Vec2,
 }
 
 impl Default for TapClicker {
@@ -54,8 +59,10 @@ impl Default for TapClicker {
 
 impl TapClicker {
     pub fn new() -> Self {
-        Self { cfg: TapConfig::default(), curled: false, down_us: 0, dragging: false }
+        Self { cfg: TapConfig::default(), curled: false, down_us: 0, dragging: false, dip_pos: Vec2::default() }
     }
+    /// Spot where the pointer waits during a dip.
+    pub fn dip_pos(&self) -> Vec2 { self.dip_pos }
     pub fn set_config(&mut self, c: TapConfig) {
         self.cfg = c;
     }
@@ -87,8 +94,16 @@ impl TapClicker {
     }
     /// One frame. `ratio` is `geometric::index_ratio(&world)`, `allow` is true
     /// when a tap may start now, `clicking_elsewhere` is true when the gesture
-    /// engine sent a click on this frame (then the tap is cancelled).
-    pub fn update(&mut self, now_us: i64, ratio: Option<f32>, allow: bool, clicking_elsewhere: bool) -> TapOutput {
+    /// engine sent a click on the last frame (then the tap is cancelled),
+    /// `cursor` is the pointer position in screen pixels.
+    pub fn update(
+        &mut self,
+        now_us: i64,
+        ratio: Option<f32>,
+        allow: bool,
+        clicking_elsewhere: bool,
+        cursor: Vec2,
+    ) -> TapOutput {
         let mut out = TapOutput::default();
         if clicking_elsewhere || !allow {
             self.reset(&mut out);
@@ -102,10 +117,11 @@ impl TapClicker {
         let was = self.curled;
         let curled = if was { r <= self.cfg.up_ratio } else { r < self.cfg.down_ratio };
         if curled && !was {
-            // Dip starts.
+            // Dip starts: remember the pointer spot, so the click lands there.
             self.curled = true;
             self.down_us = now_us;
             self.dragging = false;
+            self.dip_pos = cursor;
         } else if !curled && was {
             // Finger is extended again: release.
             self.curled = false;
@@ -125,6 +141,7 @@ impl TapClicker {
             out.actions.push(MouseAction::simple(MouseActionType::LeftDown));
         }
         out.curled = self.curled;
+        out.freeze = if self.curled && !self.dragging { Some(self.dip_pos) } else { None };
         out
     }
 }
@@ -138,28 +155,39 @@ mod tests {
         o.actions.iter().map(|a| a.kind).collect()
     }
 
-    #[test]
-    fn quick_dip_is_a_click() {
-        let mut t = TapClicker::new();
-        assert!(t.update(0, Some(1.8), true, false).actions.is_empty());
-        let _ = t.update(33_000, Some(1.20), true, false); // dip
-        assert!(t.curled());
-        let o = t.update(120_000, Some(1.80), true, false); // release
-        assert_eq!(kinds(&o), vec![MouseActionType::LeftDown, MouseActionType::LeftUp]);
-        assert!(o.tapped);
-        assert!(!t.curled());
+    fn at(x: f32, y: f32) -> Vec2 {
+        Vec2::new(x, y)
     }
 
     #[test]
-    fn held_dip_is_a_drag() {
+    fn quick_dip_is_a_click() {
         let mut t = TapClicker::new();
-        let _ = t.update(0, Some(1.8), true, false);
-        let _ = t.update(33_000, Some(1.20), true, false);
-        assert!(t.update(200_000, Some(1.20), true, false).actions.is_empty());
-        let hold = t.update(400_000, Some(1.20), true, false);
+        assert!(t.update(0, Some(1.8), true, false, at(10.0, 20.0)).actions.is_empty());
+        let dip = t.update(33_000, Some(1.20), true, false, at(10.0, 20.0)); // dip
+        assert!(t.curled());
+        // The pointer waits on the spot while the dip is held.
+        assert!(dip.freeze.is_some());
+        let o = t.update(120_000, Some(1.80), true, false, at(50.0, 60.0)); // release
+        assert_eq!(kinds(&o), vec![MouseActionType::LeftDown, MouseActionType::LeftUp]);
+        assert!(o.tapped);
+        assert!(!t.curled());
+        assert!(o.freeze.is_none());
+    }
+
+    #[test]
+    fn held_dip_is_a_drag_and_frees_the_pointer() {
+        let mut t = TapClicker::new();
+        let _ = t.update(0, Some(1.8), true, false, at(10.0, 20.0));
+        let _ = t.update(33_000, Some(1.20), true, false, at(10.0, 20.0));
+        let still = t.update(200_000, Some(1.20), true, false, at(10.0, 20.0));
+        assert!(still.actions.is_empty());
+        assert!(still.freeze.is_some());
+        let hold = t.update(400_000, Some(1.20), true, false, at(10.0, 20.0));
         assert_eq!(kinds(&hold), vec![MouseActionType::LeftDown]);
         assert!(t.dragging());
-        let rel = t.update(500_000, Some(1.80), true, false);
+        // A drag follows the hand again.
+        assert!(hold.freeze.is_none());
+        let rel = t.update(500_000, Some(1.80), true, false, at(10.0, 20.0));
         assert_eq!(kinds(&rel), vec![MouseActionType::LeftUp]);
         assert!(!rel.tapped);
     }
@@ -167,17 +195,17 @@ mod tests {
     #[test]
     fn other_click_or_disabled_cancels_the_tap() {
         let mut t = TapClicker::new();
-        let _ = t.update(0, Some(1.8), true, false);
-        let _ = t.update(33_000, Some(1.20), true, false);
+        let _ = t.update(0, Some(1.8), true, false, at(10.0, 20.0));
+        let _ = t.update(33_000, Some(1.20), true, false, at(10.0, 20.0));
         // The pinch gesture already clicked on this frame.
-        let o = t.update(66_000, Some(1.20), true, true);
+        let o = t.update(66_000, Some(1.20), true, true, at(10.0, 20.0));
         assert!(o.actions.is_empty());
         assert!(!t.curled());
         // Leaving Move mode cancels a held drag safely.
-        let _ = t.update(100_000, Some(1.20), true, false);
-        let hold = t.update(500_000, Some(1.20), true, false);
+        let _ = t.update(100_000, Some(1.20), true, false, at(10.0, 20.0));
+        let hold = t.update(500_000, Some(1.20), true, false, at(10.0, 20.0));
         assert_eq!(kinds(&hold), vec![MouseActionType::LeftDown]);
-        let o = t.update(530_000, Some(1.20), false, false);
+        let o = t.update(530_000, Some(1.20), false, false, at(10.0, 20.0));
         assert_eq!(kinds(&o), vec![MouseActionType::LeftUp]);
         assert!(!t.dragging());
     }
@@ -185,13 +213,13 @@ mod tests {
     #[test]
     fn slow_release_without_drag_is_not_a_click() {
         let mut t = TapClicker::new();
-        let _ = t.update(0, Some(1.8), true, false);
-        let _ = t.update(33_000, Some(1.20), true, false);
-        let _ = t.update(280_000, Some(1.20), true, false);
-        let o = t.update(420_000, Some(1.20), true, false);
+        let _ = t.update(0, Some(1.8), true, false, at(10.0, 20.0));
+        let _ = t.update(33_000, Some(1.20), true, false, at(10.0, 20.0));
+        let _ = t.update(280_000, Some(1.20), true, false, at(10.0, 20.0));
+        let o = t.update(420_000, Some(1.20), true, false, at(10.0, 20.0));
         // At 267 ms it is still below hold_us (300 ms); at 420 ms it becomes a drag.
         assert_eq!(kinds(&o), vec![MouseActionType::LeftDown]);
-        let rel = t.update(450_000, Some(1.80), true, false);
+        let rel = t.update(450_000, Some(1.80), true, false, at(10.0, 20.0));
         assert_eq!(kinds(&rel), vec![MouseActionType::LeftUp]);
     }
 }
