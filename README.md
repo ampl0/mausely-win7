@@ -235,8 +235,10 @@ Verified on Linux:
   WiLoR on the test photos. Not in the EXE yet: needs a non-MediaPipe hand
   crop detector, the MANO joint layer in Rust (~150 lines of matrix math), and
   the MobileHand repo has no license file. Our own synthetic-trained lifter
-  (121 KB) gave no real depth on real photos. See
-  `experiments/3d_models/README.md` on that branch.
+  (121 KB) gave no real depth on real photos. A small Rust test bench
+  (`mausely-lab`, Win32 GUI) for this model is on the branch and in the
+  `lab-v0.1` pre-release. Every model from the ideas file is checked one by
+  one in `experiments/3d_models/MODELS.md`; lab details in `LAB.md`.
 - Faster model check: the MediaPipe "hand_landmark_lite" ONNX from GitHub
   (Daming-TF/Mediapipe-hands) is the same 1.01M-parameter network with NCHW
   input (6.6 ms vs 7.4 ms in onnxruntime, same accuracy family), so it is not
