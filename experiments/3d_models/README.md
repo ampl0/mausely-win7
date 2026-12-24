@@ -126,3 +126,18 @@ MOBILEHAND_DIR=/tmp/mobilehand python mobilehand/run_mobilehand.py
 MOBILEHAND_DIR=/tmp/mobilehand python mobilehand/optimize_mobilehand.py
 python lifter/train_lifter.py && python lifter/eval_pipeline.py
 ```
+
+---
+
+## Round 3: `mausely-lab` Rust EXE with light GUI + model list checked
+
+- `MODELS.md` — every model named in `mousemodels ideas2.html` checked one
+  by one (priority, platform, license, what was tested).
+- `LAB.md` — the test bench: `src/lab/{mobilehand,mano}.rs` +
+  `src/bin/mausely_lab.rs` on this branch. Pure Rust + tract:
+  MobileHand ONNX (5.55 MB) -> 39 params -> MANO joints in Rust.
+  Parity on the 3 photos: params diff 0.00046, joints **0.000 mm** max diff;
+  model 31-37 ms, MANO 0.38 ms per frame. Windows 7 EXEs built (x64 26.2 MB,
+  x86 22.2 MB). Not run on real Windows.
+- Gesture note: MobileHand 3D joints through the old gesture MLP give wrong
+  labels; a small retrain is needed before mouse use.

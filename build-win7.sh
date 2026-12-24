@@ -27,6 +27,8 @@ build i686-win7-windows-gnu root32 tools32 i686-w64-mingw32 CC_I686_WIN7_WINDOWS
 mkdir -p release
 cp target/x86_64-win7-windows-gnu/release/mausely.exe release/mausely-x86_64-win7.exe
 cp target/i686-win7-windows-gnu/release/mausely.exe release/mausely-i686-win7.exe
+cp target/x86_64-win7-windows-gnu/release/mausely-lab.exe release/mausely-lab-x86_64-win7.exe
+cp target/i686-win7-windows-gnu/release/mausely-lab.exe release/mausely-lab-i686-win7.exe
 rm -rf release/models
 cp -r models release/models
 echo "built: release/mausely-x86_64-win7.exe release/mausely-i686-win7.exe release/models"

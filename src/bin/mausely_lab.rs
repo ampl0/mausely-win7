@@ -1,0 +1,629 @@
+//! mausely-lab — small test GUI for light, non-MediaPipe 3D hand models.
+//!
+//! Pipeline in this EXE (all pure Rust, no Python, no DLL):
+//!   camera / photo -> hand box (MediaPipe palm detector, box only)
+//!   -> 224x224 crop -> MobileHand ONNX (tract) -> 39 MANO params
+//!   -> MANO joints in Rust (src/lab/mano.rs) -> 21 3D joints (mm)
+//!   -> skeleton + gesture list in the window.
+//!
+//! Not in the main app: this is a test bench for the experimental branch
+//! `experimental/3d-non-mediapipe`.
+//!
+//! Needs next to the EXE (or given with flags):
+//!   models\palm_detection_mediapipe_2023feb.onnx   (hand box only)
+//!   mobilehand_net.onnx    (exported by experiments/.../run_mobilehand.py)
+//!   mano_right.bin         (exported by experiments/.../export_lab_data.py)
+//!
+//! Usage:
+//!   mausely-lab                          live camera 0
+//!   mausely-lab --camera 1
+//!   mausely-lab --image testimages\fist.jpg
+//!   mausely-lab --models models --data .
+//! ESC or the close button quits.
+
+fn main() {
+    #[cfg(windows)]
+    win_main();
+    #[cfg(not(windows))]
+    {
+        eprintln!("mausely-lab needs Windows (Win32 GUI + camera).");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+#[path = "../lab/mano.rs"]
+mod mano;
+#[cfg(windows)]
+#[path = "../lab/mobilehand.rs"]
+mod mobilehand;
+
+#[cfg(windows)]
+mod lab {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use mausely_core::camera::Camera;
+    use mausely_core::geometry::{Landmarks, Vec3};
+    use mausely_core::gesture::{NUM_POSES, POSE_NAMES};
+    use mausely_core::vision::{load_jpeg, Frame, PalmDetector};
+
+    use crate::mano::{self, Mano};
+    use crate::mobilehand::MobileHand;
+
+    type HWND = *mut c_void;
+    type HINSTANCE = *mut c_void;
+    type HCURSOR = *mut c_void;
+    type HBRUSH = *mut c_void;
+    type HFONT = *mut c_void;
+    type HPEN = *mut c_void;
+    type HBITMAP = *mut c_void;
+    type HGDIOBJ = *mut c_void;
+    type HDC = *mut c_void;
+    type WPARAM = usize;
+    type LPARAM = isize;
+    type LRESULT = isize;
+    type WNDPROC = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+    #[repr(C)]
+    struct WNDCLASSEXW {
+        cb_size: u32, style: u32, lpfn_wnd_proc: WNDPROC, cb_cls_extra: i32, cb_wnd_extra: i32,
+        h_instance: HINSTANCE, h_icon: *mut c_void, h_cursor: HCURSOR, hbr_background: HBRUSH,
+        lpsz_menu_name: *const u16, lpsz_class_name: *const u16, h_icon_sm: *mut c_void,
+    }
+    #[repr(C)]
+    struct POINT { x: i32, y: i32 }
+    #[repr(C)]
+    struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
+    #[repr(C)]
+    struct MSG { hwnd: HWND, message: u32, w_param: WPARAM, l_param: LPARAM, time: u32, pt: POINT }
+    #[repr(C)]
+    struct PAINTSTRUCT { hdc: HDC, f_erase: i32, rc_paint: RECT, f_restore: i32, f_inc_update: i32, rgb_reserved: [u8; 32] }
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32, bi_width: i32, bi_height: i32, bi_planes: u16, bi_bit_count: u16,
+        bi_compression: u32, bi_size_image: u32, bi_x_pels_per_meter: i32, bi_y_pels_per_meter: i32,
+        bi_clr_used: u32, bi_clr_important: u32,
+    }
+    #[repr(C)]
+    struct BITMAPINFO { bmi_header: BITMAPINFOHEADER, bmi_colors: [u32; 1] }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+        #[allow(clippy::too_many_arguments)]
+        fn CreateWindowExW(ex_style: u32, class_name: *const u16, window_name: *const u16, style: u32,
+            x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: *mut c_void,
+            instance: HINSTANCE, param: *mut c_void) -> HWND;
+        fn DefWindowProcW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
+        fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+        fn UpdateWindow(hwnd: HWND) -> i32;
+        fn DestroyWindow(hwnd: HWND) -> i32;
+        fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const MSG) -> i32;
+        fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+        fn PostQuitMessage(code: i32);
+        fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
+        fn GetClientRect(hwnd: HWND, rc: *mut RECT) -> i32;
+        fn SetTimer(hwnd: HWND, id: usize, elapse: u32, func: *mut c_void) -> usize;
+        fn InvalidateRect(hwnd: HWND, rc: *const RECT, erase: i32) -> i32;
+        fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+        fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> i32;
+        fn DrawTextW(hdc: HDC, text: *const u16, len: i32, rc: *mut RECT, format: u32) -> i32;
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> HBITMAP;
+        fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
+        fn DeleteObject(obj: HGDIOBJ) -> i32;
+        fn DeleteDC(hdc: HDC) -> i32;
+        fn BitBlt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        fn StretchDIBits(hdc: HDC, x: i32, y: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32,
+            bits: *const c_void, bmi: *const BITMAPINFO, usage: u32, rop: u32) -> i32;
+        fn CreateSolidBrush(color: u32) -> HBRUSH;
+        fn CreatePen(style: i32, width: i32, color: u32) -> HPEN;
+        #[allow(clippy::too_many_arguments)]
+        fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32,
+            italic: u32, underline: u32, strike_out: u32, char_set: u32, out_precision: u32,
+            clip_precision: u32, quality: u32, pitch_and_family: u32, face: *const u16) -> HFONT;
+        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+        fn SetTextColor(hdc: HDC, color: u32) -> u32;
+        fn MoveToEx(hdc: HDC, x: i32, y: i32, old: *mut c_void) -> i32;
+        fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
+        fn Ellipse(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32;
+        fn Rectangle(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32;
+        fn GetStockObject(index: i32) -> HGDIOBJ;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    }
+
+    const WM_DESTROY: u32 = 2;
+    const WM_PAINT: u32 = 15;
+    const WM_TIMER: u32 = 0x0113;
+    const WS_OVERLAPPED: u32 = 0;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const SW_SHOW: i32 = 5;
+    const DT_LEFT: u32 = 0;
+    const DT_SINGLELINE: u32 = 0x20;
+    const TRANSPARENT: i32 = 1;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BI_RGB: u32 = 0;
+    const PS_SOLID: i32 = 0;
+    const NULL_BRUSH: i32 = 5;
+    const ANTIALIASED_QUALITY: u32 = 4;
+    const DEFAULT_CHARSET: u32 = 1;
+    const FW_NORMAL: i32 = 400;
+    const FW_BOLD: i32 = 700;
+    const IDC_ARROW: usize = 32512;
+
+    const fn rgb(r: u32, g: u32, b: u32) -> u32 { r | (g << 8) | (b << 16) }
+    const C_BG: u32 = rgb(16, 20, 26);
+    const C_PANEL: u32 = rgb(25, 31, 40);
+    const C_TEXT: u32 = rgb(233, 239, 246);
+    const C_MUTED: u32 = rgb(145, 160, 176);
+    const C_ACCENT: u32 = rgb(64, 170, 245);
+    const C_GREEN: u32 = rgb(46, 190, 108);
+    const C_RED: u32 = rgb(214, 72, 58);
+    const C_AMBER: u32 = rgb(240, 170, 50);
+    const C_BOX: u32 = rgb(255, 214, 64);
+
+    const WIN_W: i32 = 980;
+    const WIN_H: i32 = 640;
+    const VID: (i32, i32, i32, i32) = (12, 44, 640, 480);
+    const PANEL_X: i32 = 668;
+
+    const BONES: [(usize, usize); 21] = [
+        (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10),
+        (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (17, 18),
+        (18, 19), (19, 20), (0, 17),
+    ];
+
+    struct Fonts { title: HFONT, bold: HFONT, small: HFONT, tiny: HFONT }
+
+    struct State {
+        model: MobileHand,
+        mano: Mano,
+        palm: PalmDetector,
+        camera: Option<Camera>,
+        photo: Option<Frame>,
+        pub_err: Option<String>,
+        fps: f32,
+        model_ms: f32,
+        mano_ms: f32,
+        total_ms: f32,
+        palm_mm: f32,
+        probs: [f32; NUM_POSES],
+        pose_index: Option<usize>,
+        hand: bool,
+        crop: Option<(f32, f32, f32)>, // x0, y0, side in source pixels
+        kp: [[f32; 2]; 21],
+        last: Instant,
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+
+    unsafe fn make_font(px: i32, weight: i32) -> HFONT {
+        let face = to_wide("Segoe UI");
+        CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr())
+    }
+    unsafe fn text(hdc: HDC, font: HFONT, x: i32, y: i32, s: &str, color: u32) {
+        let old = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        let w = to_wide(s);
+        let mut rc = RECT { left: x, top: y, right: x + 400, bottom: y + 24 };
+        DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rc, DT_LEFT | DT_SINGLELINE);
+        SelectObject(hdc, old);
+    }
+    unsafe fn fill(hdc: HDC, l: i32, t: i32, r: i32, b: i32, color: u32) {
+        let br = CreateSolidBrush(color);
+        let old = SelectObject(hdc, br);
+        let mut rc = RECT { left: l, top: t, right: r, bottom: b };
+        // FillRect is in user32; use GDI Rectangle with a null pen instead.
+        let null_pen = GetStockObject(7); // NULL_PEN
+        let old_pen = SelectObject(hdc, null_pen);
+        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old);
+        let _ = &mut rc;
+        DeleteObject(br);
+    }
+
+    impl State {
+        fn process(&mut self, frame: &Frame) {
+            let t0 = Instant::now();
+            let r = self.process_inner(frame);
+            if let Err(e) = r { self.pub_err = Some(e); }
+            self.total_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
+            let now = Instant::now();
+            let dt = now.duration_since(self.last).as_secs_f32();
+            self.last = now;
+            if dt > 0.001 { self.fps = 0.9 * self.fps + 0.1 * (1.0 / dt); }
+        }
+
+        fn process_inner(&mut self, frame: &Frame) -> Result<(), String> {
+            let fw = frame.width.max(1);
+            let fh = frame.height.max(1);
+            // 1. Hand box (palm detector is used only to find the box).
+            let dets = self.palm.detect(frame, 0.5, 0.3);
+            let Some(d) = dets.first().cloned() else {
+                self.hand = false;
+                self.crop = None;
+                self.probs = [0.0; NUM_POSES];
+                self.pose_index = None;
+                return Ok(());
+            };
+            let (w, h) = ((d.x2 - d.x1).abs(), (d.y2 - d.y1).abs());
+            let (cx, cy) = ((d.x1 + d.x2) * 0.5, (d.y1 + d.y2) * 0.5);
+            let mut side = w.max(h) * 1.9;
+            side = side.max(32.0).min(fh as f32).min(fw as f32);
+            let x0 = (cx - side * 0.5).clamp(0.0, (fw as f32 - side).max(0.0));
+            let y0 = (cy - side * 0.5).clamp(0.0, (fh as f32 - side).max(0.0));
+            self.crop = Some((x0, y0, side));
+            // 2. 224x224 RGB crop (bilinear), channel first, /255.
+            const S: usize = 224;
+            let mut chw = vec![0.0f32; 3 * S * S];
+            let inv = side / S as f32;
+            for v in 0..S {
+                let sy = y0 + (v as f32 + 0.5) * inv - 0.5;
+                let y_a = sy.floor() as i32;
+                let fy = sy - y_a as f32;
+                for u in 0..S {
+                    let sx = x0 + (u as f32 + 0.5) * inv - 0.5;
+                    let x_a = sx.floor() as i32;
+                    let fx = sx - x_a as f32;
+                    let mut acc = [0.0f32; 3];
+                    for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
+                        for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
+                            let px = (x_a + dx).clamp(0, fw - 1) as usize;
+                            let py = (y_a + dy).clamp(0, fh - 1) as usize;
+                            let p = (py * fw as usize + px) * 4;
+                            let wgt = wx * wy;
+                            if p + 2 < frame.bgra.len() {
+                                acc[0] += wgt * frame.bgra[p + 2] as f32;
+                                acc[1] += wgt * frame.bgra[p + 1] as f32;
+                                acc[2] += wgt * frame.bgra[p] as f32;
+                            }
+                        }
+                    }
+                    let o = v * S + u;
+                    chw[o] = acc[0] / 255.0;
+                    chw[S * S + o] = acc[1] / 255.0;
+                    chw[2 * S * S + o] = acc[2] / 255.0;
+                }
+            }
+            // 3. MobileHand ONNX -> 39 params.
+            let tm = Instant::now();
+            let params = self.model.run(&chw)?;
+            self.model_ms = tm.elapsed().as_secs_f64() as f32 * 1000.0;
+            // 4. MANO joints in Rust.
+            let tj = Instant::now();
+            let joints = self.mano.joints(&params);
+            self.mano_ms = tj.elapsed().as_secs_f64() as f32 * 1000.0;
+            self.palm_mm = mano::palm_mm(&joints);
+            // 5. 2D keypoints on the crop -> source pixels.
+            let kp224 = mano::keypoints_2d(&joints, &params);
+            for i in 0..21 {
+                self.kp[i] = [
+                    x0 + kp224[i][0] / S as f32 * side,
+                    y0 + kp224[i][1] / S as f32 * side,
+                ];
+            }
+            // 6. Gestures: same MLP + geometry as the main app, fed with the 3D joints.
+            let shifted = mano::shift_to_knuckle(&joints);
+            let mut lm2: Landmarks = [Vec3::default(); 21];
+            for i in 0..21 {
+                lm2[i] = Vec3::new(shifted[i][0] / 1000.0, shifted[i][1] / 1000.0, shifted[i][2] / 1000.0);
+            }
+            let cls = mausely_core::classifier::GestureClassifier::load(std::path::Path::new("")).unwrap();
+            let p5 = cls.classify(&mausely_core::features::compute_features(&lm2));
+            let geo = mausely_core::geometric::classify(&lm2);
+            let mut probs = [0.0f32; NUM_POSES];
+            probs[..5].copy_from_slice(&p5);
+            if let Some((gi, gconf)) = mausely_core::geometric::top(&geo) {
+                if gconf >= 0.5 {
+                    for p in probs[..5].iter_mut() { *p = (*p * 0.05).min(0.05); }
+                    probs[5 + gi] = gconf;
+                }
+            }
+            let best = (0..NUM_POSES).max_by(|&a, &b| probs[a].partial_cmp(&probs[b]).unwrap()).unwrap();
+            self.probs = probs;
+            self.pose_index = Some(best);
+            self.hand = true;
+            Ok(())
+        }
+    }
+
+    static mut STATE: *mut State = std::ptr::null_mut();
+    static mut FONTS: *mut Fonts = std::ptr::null_mut();
+    static mut FLIP: *mut Vec<u8> = std::ptr::null_mut();
+
+    unsafe fn paint(hwnd: HWND) {
+        let st = &mut *STATE;
+        let fonts = &*FONTS;
+        let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(hwnd, &mut cr);
+        let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, cw, ch);
+        let old_bmp = SelectObject(mem, bmp);
+        SetBkMode(mem, TRANSPARENT);
+        fill(mem, 0, 0, cw, ch, C_BG);
+
+        // Left: picture.
+        let (vx, vy, vw, vh) = VID;
+        fill(mem, vx - 1, vy - 1, vx + vw + 1, vy + vh + 1, C_PANEL);
+        let shown: Option<&Frame> = if let Some(p) = &st.photo {
+            Some(p)
+        } else {
+            None
+        };
+        if let Some(f) = shown {
+            let fw = f.width.max(1);
+            let fh = f.height.max(1);
+            let flip = &mut *FLIP;
+            let row = fw as usize * 4;
+            flip.resize(row * fh as usize, 0);
+            for y in 0..fh as usize {
+                for x in 0..fw as usize {
+                    let s = y * row + x * 4;
+                    let d = y * row + (fw as usize - 1 - x) * 4;
+                    flip[d..d + 4].copy_from_slice(&f.bgra[s..s + 4]);
+                }
+            }
+            let bmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: fw, bi_height: -fh, bi_planes: 1, bi_bit_count: 32,
+                    bi_compression: BI_RGB, bi_size_image: 0, bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0, bi_clr_used: 0, bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            StretchDIBits(mem, vx, vy, vw, vh, 0, 0, fw, fh, flip.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS, SRCCOPY);
+
+            // Crop box and skeleton (picture is mirrored on screen).
+            let map = |x: f32, y: f32| -> (i32, i32) {
+                (
+                    vx + ((1.0 - x / fw as f32) * vw as f32).round() as i32,
+                    vy + ((y / fh as f32) * vh as f32).round() as i32,
+                )
+            };
+            let null_br = GetStockObject(NULL_BRUSH);
+            if let Some((x0, y0, side)) = st.crop {
+                let pen = CreatePen(PS_SOLID, 1, C_BOX);
+                let op = SelectObject(mem, pen);
+                let ob = SelectObject(mem, null_br);
+                let (ax, ay) = map(x0 + side, y0);
+                let (bx, by) = map(x0, y0 + side);
+                Rectangle(mem, ax, ay, bx, by);
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+                DeleteObject(pen);
+            }
+            if st.hand {
+                let pen = CreatePen(PS_SOLID, 2, C_ACCENT);
+                let op = SelectObject(mem, pen);
+                for &(a, b) in BONES.iter() {
+                    let (x1, y1) = map(st.kp[a][0], st.kp[a][1]);
+                    let (x2, y2) = map(st.kp[b][0], st.kp[b][1]);
+                    MoveToEx(mem, x1, y1, std::ptr::null_mut());
+                    LineTo(mem, x2, y2);
+                }
+                SelectObject(mem, op);
+                DeleteObject(pen);
+                let pen = CreatePen(PS_SOLID, 1, C_GREEN);
+                let op = SelectObject(mem, pen);
+                let ob = SelectObject(mem, null_br);
+                for i in 0..21 {
+                    let (x, y) = map(st.kp[i][0], st.kp[i][1]);
+                    let col = if i == 8 { C_BOX } else { C_GREEN };
+                    let pen2 = CreatePen(PS_SOLID, 2, col);
+                    let op2 = SelectObject(mem, pen2);
+                    Ellipse(mem, x - 4, y - 4, x + 4, y + 4);
+                    SelectObject(mem, op2);
+                    DeleteObject(pen2);
+                }
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+                DeleteObject(pen);
+            }
+        }
+
+        // Title.
+        text(mem, fonts.title, vx, 10, "mausely-lab  -  light 3D hand model test bench", C_TEXT);
+
+        // Right panel.
+        let px = PANEL_X;
+        let mut y = 44;
+        let line = |s: &str, color: u32, f: HFONT, y: &mut i32| {
+            text(mem, f, px, *y, s, color);
+            *y += 24;
+        };
+        line("MODEL: MobileHand (non-MediaPipe)", C_ACCENT, fonts.bold, &mut y);
+        line("MobileNetV3 + 3-step regressor -> MANO", C_MUTED, fonts.tiny, &mut y);
+        line("ONNX 224x224 (5.5 MB) on tract, pure Rust", C_MUTED, fonts.tiny, &mut y);
+        line("MANO joints in Rust: 21 joints, 3D in mm", C_MUTED, fonts.tiny, &mut y);
+        y += 8;
+        line(&format!("fps: {:.1}", st.fps), C_TEXT, fonts.small, &mut y);
+        line(&format!("model: {:.1} ms   MANO: {:.2} ms", st.model_ms, st.mano_ms), C_TEXT, fonts.small, &mut y);
+        line(&format!("frame total: {:.1} ms", st.total_ms), C_TEXT, fonts.small, &mut y);
+        if st.hand {
+            line(&format!("hand: found   palm: {:.1} mm", st.palm_mm), C_GREEN, fonts.small, &mut y);
+        } else {
+            line("hand: not found (show your hand)", C_AMBER, fonts.small, &mut y);
+        }
+        if let Some(e) = &st.pub_err {
+            line(&format!("error: {e}"), C_RED, fonts.tiny, &mut y);
+        }
+        y += 8;
+        line("GESTURES (from the 3D joints):", C_ACCENT, fonts.bold, &mut y);
+        for i in 0..NUM_POSES {
+            let p = if st.hand { st.probs[i].clamp(0.0, 1.0) } else { 0.0 };
+            let active = st.hand && st.pose_index == Some(i);
+            let col = if active { C_TEXT } else if p > 0.2 { C_MUTED } else { rgb(90, 100, 114) };
+            text(mem, if active { fonts.bold } else { fonts.small }, px, y, POSE_NAMES[i], col);
+            let pct = if st.hand { format!("{:.0}%", p * 100.0) } else { "-".into() };
+            text(mem, fonts.small, px + 200, y, &pct, col);
+            // Small bar.
+            let bw = 80;
+            fill(mem, px + 210, y + 6, px + 210 + bw, y + 14, rgb(52, 64, 78));
+            let w = (p * bw as f32).round() as i32;
+            if w > 2 {
+                fill(mem, px + 210, y + 6, px + 210 + w, y + 14, if active { C_ACCENT } else { rgb(70, 100, 130) });
+            }
+            y += 22;
+        }
+        text(mem, fonts.tiny, px, WIN_H - 36, "Box from MediaPipe palm detector only.", C_MUTED);
+        text(mem, fonts.tiny, px, WIN_H - 20, "ESC or close button quits.", C_MUTED);
+
+        BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+
+    }
+
+    pub fn run() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut camera_index: usize = 0;
+        let mut image: Option<String> = None;
+        let mut models = PathBuf::from("models");
+        let mut data = PathBuf::from(".");
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--camera" => { camera_index = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0); i += 2; }
+                "--image" => { image = args.get(i + 1).cloned(); i += 2; }
+                "--models" => { models = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default()); i += 2; }
+                "--data" => { data = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default()); i += 2; }
+                _ => { i += 1; }
+            }
+        }
+        let palm = match PalmDetector::load(&models.join("palm_detection_mediapipe_2023feb.onnx")) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("palm model: {e}"); std::process::exit(1); }
+        };
+        let model = match MobileHand::load(&data.join("mobilehand_net.onnx")) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("MobileHand: {e}"); std::process::exit(1); }
+        };
+        let mano = match Mano::load(&data.join("mano_right.bin")) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("MANO: {e}"); std::process::exit(1); }
+        };
+        let camera = if image.is_none() {
+            match Camera::open(camera_index) {
+                Ok(c) => Some(c),
+                Err(e) => { eprintln!("camera: {e}"); std::process::exit(1); }
+            }
+        } else {
+            None
+        };
+        let mut st = Box::new(State {
+            model, mano, palm, camera, photo: None, pub_err: None, fps: 0.0, model_ms: 0.0,
+            mano_ms: 0.0, total_ms: 0.0, palm_mm: 0.0, probs: [0.0; NUM_POSES], pose_index: None,
+            hand: false, crop: None, kp: [[0.0; 2]; 21], last: Instant::now(),
+        });
+        if let Some(p) = &image {
+            match load_jpeg(std::path::Path::new(p)) {
+                Ok(f) => {
+                    st.process(&f);
+                    st.fps = 1.0;
+                    st.photo = Some(f);
+                }
+                Err(e) => { eprintln!("image: {e}"); std::process::exit(1); }
+            }
+        }
+        let flip: Box<Vec<u8>> = Box::new(Vec::new());
+        unsafe {
+            let fonts = Box::new(Fonts {
+                title: make_font(20, FW_BOLD), bold: make_font(14, FW_BOLD),
+                small: make_font(13, FW_NORMAL), tiny: make_font(12, FW_NORMAL),
+            });
+            STATE = &mut *st;
+            FONTS = &mut *(Box::into_raw(fonts));
+            FLIP = Box::into_raw(flip);
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = to_wide("MauselyLab");
+            let wc = WNDCLASSEXW {
+                cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0, lpfn_wnd_proc: wnd_proc_entry, cb_cls_extra: 0, cb_wnd_extra: 0,
+                h_instance: hinst, h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16),
+                hbr_background: CreateSolidBrush(C_BG), lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(), h_icon_sm: std::ptr::null_mut(),
+            };
+            RegisterClassExW(&wc);
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let mut rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+            adjust_window_rect(&mut rc, style);
+            let ww = rc.right - rc.left;
+            let wh = rc.bottom - rc.top;
+            let title = to_wide("mausely-lab - light 3D hand model test bench");
+            let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), style, 40, 40, ww, wh,
+                std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null_mut());
+            if hwnd.is_null() { eprintln!("cannot create window"); std::process::exit(1); }
+            SetTimer(hwnd, 1, 15, std::ptr::null_mut());
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    // The window procedure is outside `paint` (Rust cannot nest extern fns cleanly).
+    unsafe extern "system" fn wnd_proc_entry(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        use std::ptr::null_mut;
+        match msg {
+            WM_DESTROY => { PostQuitMessage(0); 0 }
+            WM_PAINT => { paint(hwnd); 0 }
+            WM_TIMER => {
+                let st = &mut *STATE;
+                if (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0 {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                if let Some(cam) = st.camera.as_mut() {
+                    match cam.read() {
+                        Ok(f) => {
+                            st.photo = Some(f);
+                            let f = (*st).photo.clone().unwrap();
+                            st.process(&f);
+                        }
+                        Err(e) => { st.pub_err = Some(format!("camera: {e}")); }
+                    }
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    unsafe fn adjust_window_rect(rc: *mut RECT, style: u32) {
+        extern "system" {
+            fn AdjustWindowRect(rc: *mut RECT, style: u32, menu: i32) -> i32;
+        }
+        AdjustWindowRect(rc, style, 0);
+    }
+}
+
+#[cfg(windows)]
+fn win_main() {
+    lab::run();
+}
