@@ -227,11 +227,16 @@ Verified on Linux:
   photos (`cargo run --example parity`: max diff 0.000000); on this VM one
   call takes 4.6 µs baked vs 8.3 µs through tract.
 - Experimental branch `experimental/3d-non-mediapipe` (not main): runs
-  non-MediaPipe and 3D hand models on the same test photos with Python
-  (OpenMMLab RTMPose-m hand ONNX; WiLoR 3D hand reconstruction). See
-  `experiments/3d_models/README.md` on that branch. These models are not in
-  the EXE: RTMPose is 2D only, and WiLoR needs ~2 GB of Python/PyTorch and
-  about 5 s per frame on CPU.
+  non-MediaPipe and 3D hand models on the same test photos (OpenMMLab
+  RTMPose-m hand; WiLoR 3D; MobileHand 3D; our tiny 2D->3D lifter). Light 3D
+  candidate found: **MobileHand** (15 MB, non-MediaPipe, 21 3D joints + 778
+  vertices). Its ONNX network (5.55 MB, 224x224 fp32) runs in 2.6-5.5 ms
+  (onnxruntime) or 31.5 ms in pure-Rust tract, PA-MPJPE 9.18 mm against
+  WiLoR on the test photos. Not in the EXE yet: needs a non-MediaPipe hand
+  crop detector, the MANO joint layer in Rust (~150 lines of matrix math), and
+  the MobileHand repo has no license file. Our own synthetic-trained lifter
+  (121 KB) gave no real depth on real photos. See
+  `experiments/3d_models/README.md` on that branch.
 - Faster model check: the MediaPipe "hand_landmark_lite" ONNX from GitHub
   (Daming-TF/Mediapipe-hands) is the same 1.01M-parameter network with NCHW
   input (6.6 ms vs 7.4 ms in onnxruntime, same accuracy family), so it is not
