@@ -193,3 +193,51 @@ Verified on Linux (this VM, no webcam, no Windows):
 Not verified here:
 - Real feel of the tremor hold and tap freeze on a Windows 7 webcam (shake
   amplitude at the dead zone value, tap hold to drag).
+
+## Beep on ON/OFF, hand side, all 11 gesture percents (this round, v0.3.0)
+
+Changes:
+- `src/win7.rs`: `beep(enabled)` — `Beep` from kernel32 (present on Windows 7)
+  in a short helper thread, high tone (950 Hz) for ON, low tone (520 Hz) for
+  OFF. Called on every control change: status box, `Ctrl+Alt+M`, gesture.
+- `src/settings.rs`: `HandSide` (Either / Left / Right), `hand_side` and
+  `beep` settings (ini keys `hand_side=any|left|right`, `beep=1|0`).
+- `src/vision.rs`: `HandTracker.hand_side`; a hand of the other side is
+  ignored (also during palm-search: the next palm of the frame is tried).
+  `HandLandmarks::side()` from the model handedness score (> 0.5 = right).
+- `src/live.rs`: snapshot carries `pose_probs` (all 11), `hand_side`,
+  `handedness`; console prints hand side and the percent of all 11 gestures
+  every 2 s; beep on every ON/OFF.
+- `src/gui.rs`: bars show all 11 gestures (5 model + 6 geometry), hand line
+  "Hand: RIGHT hand detected / LEFT hand detected", 2 new rows:
+  "Hand to use: ANY / RIGHT / LEFT", "Beep when ON / OFF".
+- `src/main.rs`: `--image` prints hand side, handedness % and the percent of
+  all 11 gestures.
+
+Verified on Linux (this VM, no webcam, no Windows):
+- `cargo test --offline`: 15 integration tests + 9 unit tests pass (new:
+  `hand_side_and_beep_settings_round_trip`).
+- `--image` on the 3 test photos: hand RIGHT (handedness 100% / 100% / 99%),
+  all 11 percents printed (fist: FIST 95%; pointing_up: OPEN HAND 96%;
+  victory: SCROLL 86%).
+- Windows 7 EXEs rebuilt with `./build-win7.sh` (x64 26,114,048 B,
+  i686 22,032,384 B).
+
+Not verified here:
+- Beep sound on a real Windows 7 PC (Beep() goes to the default sound
+  device; on some PCs with no system speaker it may be silent - the PC
+  beep driver maps it to the sound card).
+- Hand side detection on a real webcam with a left hand (model output only
+  checked on the 3 right-hand photos).
+
+## Experiments: non-MediaPipe and 3D hand models (branch `experimental/3d-non-mediapipe`)
+
+Not in the EXE. Python scripts in `experiments/3d_models/` on that branch:
+- RTMPose-m hand (OpenMMLab, 2D, 21 keypoints, ONNX, CPU): 112-157 ms per
+  image here; gestures guessed from the keypoints match the photos
+  (fist, pointing, V sign).
+- WiLoR-mini 3D (YOLO hand detector + ViT + MANO, PyTorch CPU): 2.6-3.7 s
+  per image, 2.6 GB weights, 778 vertices, palm 0.095 m, depth range
+  0.05-0.07 m on the 3 photos.
+Both are too heavy for old Windows 7 PCs; that is why they stay on the
+branch.

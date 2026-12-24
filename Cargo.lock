@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "mausely-win7"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "jpeg-decoder",
  "tract-onnx",

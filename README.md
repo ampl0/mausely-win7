@@ -34,12 +34,14 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
    - left: live camera view with the hand skeleton drawn on it and an outline
      of the active hand area (in test mode: a fake desktop with a drawn
      circle - see "Settings, calibration and test mode" below);
-   - below the video: confidence bars for the 5 gestures and a "Pause video"
-     button that freezes the camera and the preview;
+   - below the video: a live bar and percent for **all 11 gestures** (5 model
+     classes + 6 geometry gestures) and a "Pause video" button that freezes
+     the camera and the preview;
    - right: a big clickable status box (green = ON, gray = OFF, amber =
      paused / calibrating), the current gesture and the function it runs,
-     fps / timing, the settings buttons (including the hold time of the
-     stop/resume gesture), the gesture-to-function list and "Exit";
+     the side of the hand it sees (RIGHT or LEFT), fps / timing, the settings
+     buttons (including the hold time of the stop/resume gesture and which
+     hand to use), the gesture-to-function list and "Exit";
    - every control is drawn directly on the window page, so nothing can
      disappear when the window is resized or scrolled; on narrow screens the
      camera column shrinks and the right panel stays visible;
@@ -47,7 +49,8 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
    It starts **paused**. Click the big status box (or press `Ctrl+Alt+M`, or
    hold the pause/resume gesture for the set time while the bar fills) to turn
    control ON. Click it again to stop. `ESC` (window in front) or the close
-   button quits.
+   button quits. A short **beep** sounds on every ON (high beep) and OFF (low
+   beep); the beep can be turned off in the settings.
    When started from a command prompt, the console stays; when started by
    double-click, the black console window is hidden automatically.
 
@@ -90,6 +93,20 @@ finger no longer drags the cursor off the target, so the click lands where
 you aimed. A held dip (drag) frees the pointer again.
 - **Dwell click does not mix with a dip**: a held dip is a drag, so the dwell
 countdown is cleared while the finger is dipped.
+
+### Choose the hand and see every gesture
+
+- **Hand to use** (default ANY HAND): set it to RIGHT HAND or LEFT HAND and
+  the other hand is ignored (no cursor move, no clicks from it). The model's
+  handedness score picks the hand; the panel shows "Hand: RIGHT hand detected"
+  or "Hand: LEFT hand detected".
+- **All gestures listed**: under the camera picture every one of the 11
+  gestures has a bar and a percent (0..100%). In `--console` mode the same
+  list is printed every 2 seconds, and `--image` prints it for a photo.
+  The hand side and its handedness percent are printed there too.
+- **Beep on ON / OFF** (default ON): short beep when control turns ON or OFF
+  (high tone = ON, low tone = OFF). Works for the status box, `Ctrl+Alt+M`
+  and the pause/resume gesture.
 
 ### More gestures than the 5 model classes
 
@@ -135,6 +152,8 @@ saved in `mausely.ini` next to the EXE and load again on the next start.
 | Dwell click: ON / OFF | Left click by resting the pointer still for the dwell time. |
 | Dwell click time - / + (0.3 .. 3.0 s) | How long the pointer must stay still before a dwell click. |
 | Fast search: ON / OFF | Run the palm detector on every 2nd frame only while no hand is seen (halves the search CPU load). |
+| Hand to use: ANY / RIGHT / LEFT | Which hand controls the mouse. The other hand is ignored. |
+| Beep when ON / OFF: ON / OFF | Short beep when control turns ON or OFF. |
 | Gesture buttons (OPEN HAND ... FOUR) | Every gesture in the list can be assigned to a function: Move pointer, Left click, Right click, Scroll wheel, Pause / resume, or Off (ignored). Click a button to cycle its function. |
 
 The model has 5 gesture classes (OPEN HAND, PINCH INDEX, PINCH MIDDLE,
@@ -168,6 +187,12 @@ block the mouse) and never appears outside test mode.
 - **Tap click** (`src/tap.rs`) and **dwell click** (`src/gesture.rs`): left
   click without a pinch (index finger dip, or rest the pointer still).
   The pointer waits on the dip spot, so the click stays on the target.
+- **Hand side** (`HandSide` in `src/settings.rs`, `HandTracker.hand_side` in
+  `src/vision.rs`): uses the model handedness score (above 0.5 = right hand)
+  to ignore the other hand. All 11 gesture percents and the hand side are
+  shown in the window, in `--console` and in `--image`.
+- **Beep** (`win7::beep`): `Beep` from kernel32 in a short helper thread on
+  every control ON / OFF. No extra DLL.
 - **Tremor hold** (`Stabilizer` in `src/smoother.rs`): holds the pointer on
   one spot while the hand shakes inside the dead zone + 2 px.
   Gesture ideas checked from open GitHub projects: alexandriax/pawvis,
@@ -193,11 +218,20 @@ Verified on Linux:
   - `fist.jpg` → FIST (0.95), `pointing_up.jpg` → MOVE (0.96),
     `victory.jpg` → SCROLL (0.86); presence 0.99; palm size 0.09 m.
 - PE import check: both EXEs use subsystem 6.0 and only Windows 7 DLLs.
-- Core logic selftest passes. `cargo test --offline`: 14 integration tests +
+- Core logic selftest passes. `cargo test --offline`: 15 integration tests +
   unit tests in `geometric`, `tap`, `gesture_net` all pass.
+- Hand side from the model on the test photos: all three are RIGHT hands
+  (handedness 0.994-0.999); `--image` prints side, handedness percent and
+  the percent of all 11 gestures.
 - Baked classifier matches `gesture_mlp.onnx` (tract) exactly on the test
   photos (`cargo run --example parity`: max diff 0.000000); on this VM one
   call takes 4.6 µs baked vs 8.3 µs through tract.
+- Experimental branch `experimental/3d-non-mediapipe` (not main): runs
+  non-MediaPipe and 3D hand models on the same test photos with Python
+  (OpenMMLab RTMPose-m hand ONNX; WiLoR 3D hand reconstruction). See
+  `experiments/3d_models/README.md` on that branch. These models are not in
+  the EXE: RTMPose is 2D only, and WiLoR needs ~2 GB of Python/PyTorch and
+  about 5 s per frame on CPU.
 - Faster model check: the MediaPipe "hand_landmark_lite" ONNX from GitHub
   (Daming-TF/Mediapipe-hands) is the same 1.01M-parameter network with NCHW
   input (6.6 ms vs 7.4 ms in onnxruntime, same accuracy family), so it is not

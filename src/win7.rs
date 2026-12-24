@@ -20,6 +20,18 @@ fn key_down(vk: i32) -> bool {
 
 pub fn escape_pressed() -> bool { key_down(0x1B) }
 
+/// Beep when control turns ON or OFF. Runs on a short helper thread so the
+/// gesture loop never waits for the sound. Windows 7 has Beep in kernel32.
+pub fn beep(enabled: bool) {
+    extern "system" {
+        fn Beep(freq: u32, dur: u32) -> i32;
+    }
+    let (freq, dur) = if enabled { (950u32, 110u32) } else { (520u32, 110u32) };
+    std::thread::spawn(move || unsafe {
+        Beep(freq, dur);
+    });
+}
+
 /// True while Ctrl+Alt+M is held (global hotkey, no window focus needed).
 pub fn hotkey_down() -> bool { key_down(0x11) && key_down(0x12) && key_down(0x4D) }
 

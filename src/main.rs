@@ -75,6 +75,7 @@ fn run_image(models: &Path, image: &str) {
                 None => "?",
             };
             let geo = mausely_core::geometric::classify(&lm.world);
+            let side = if lm.handedness > 0.5 { "RIGHT" } else { "LEFT" };
             let geo_txt = match mausely_core::geometric::top(&geo) {
                 Some((i, c)) if c >= 0.5 => {
                     format!(" geo={} ({:.2})", mausely_core::geometric::GEO_NAMES[i], c)
@@ -82,10 +83,22 @@ fn run_image(models: &Path, image: &str) {
                 _ => String::new(),
             };
             println!(
-                "{}: valid={} presence={:.3} palm_m={:.3} pose={}{} total={:.1}ms (palm {:.1}ms, lm {:.1}ms)",
-                image, r.valid, lm.presence,
+                "{}: valid={} hand={} ({:.0}%) presence={:.3} palm_m={:.3} pose={}{} total={:.1}ms (palm {:.1}ms, lm {:.1}ms)",
+                image, r.valid, side, lm.handedness * 100.0, lm.presence,
                 (lm.world[9] - lm.world[0]).len(), pose, geo_txt, ms, times.palm_ms, times.landmark_ms
             );
+            // List and percent of every gesture the program can recognise.
+            let mut line = format!("  {}: {:.0}%", mausely_core::gesture::POSE_NAMES[0],
+                probs.as_ref().map(|p| p[0]).unwrap_or(0.0) * 100.0);
+            for i in 1..mausely_core::gesture::NUM_POSES {
+                let p = if i < 5 {
+                    probs.as_ref().map(|p| p[i]).unwrap_or(0.0)
+                } else {
+                    geo[i - 5]
+                };
+                line.push_str(&format!(" | {} {:.0}%", mausely_core::gesture::POSE_NAMES[i], p * 100.0));
+            }
+            println!("{line}");
         }
         _ => { println!("{image}: NO HAND ({ms:.1}ms)"); std::process::exit(1); }
     }

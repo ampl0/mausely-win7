@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use mausely_core::geometry::Vec2;
 use mausely_core::gesture::{Func, FUNC_NAMES, NUM_POSES};
-use mausely_core::settings::PointerMode;
+use mausely_core::settings::{HandSide, PointerMode};
 use crate::live::{self, LiveHandle, Snapshot, POSE_NAMES};
 
 type HWND = *mut c_void;
@@ -296,6 +296,8 @@ const ID_DWELL: usize = 22;
 const ID_DWELL_MINUS: usize = 23;
 const ID_DWELL_PLUS: usize = 24;
 const ID_FAST: usize = 25;
+const ID_HAND: usize = 26;
+const ID_BEEP: usize = 27;
 /// First ID of the gesture-function buttons (OPEN HAND .. FOUR).
 const ID_GEST_BASE: usize = 40;
 
@@ -469,7 +471,7 @@ fn compute_layout(cw: i32, _ch: i32) -> Layout {
     let bars_y0 = bars_label_y + 22;
     let bars_x = left_x + 122;
     let bars_w = (left_w - 122 - 56).max(60);
-    let pause_t = bars_y0 + 5 * 18 + 12;
+    let pause_t = bars_y0 + NUM_POSES as i32 * 18 + 12;
     let pause = Rect::new(left_x, pause_t, left_x + left_w, pause_t + 30);
 
     let panel_t = 8;
@@ -477,7 +479,7 @@ fn compute_layout(cw: i32, _ch: i32) -> Layout {
     let pw = panel_w - 24;
     let status = Rect::new(px, 68, px + pw, 68 + 60);
     let row_y = 292;
-    let rows_bottom = row_y + 14 * ROW_H;
+    let rows_bottom = row_y + 16 * ROW_H;
     let gest_label_y = rows_bottom + 16;
     let gest_y = gest_label_y + 18;
     let gest_bottom = gest_y + NUM_POSES as i32 * GEST_ROW_H;
@@ -985,17 +987,19 @@ unsafe fn draw_test_screen(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layou
 
 unsafe fn draw_bars(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layout) {
     let left = lay.vid.l;
-    draw_text(hdc, fonts.label, left + 4, lay.bars_label_y, "GESTURE CONFIDENCE", C_MUTED);
+    draw_text(hdc, fonts.label, left + 4, lay.bars_label_y, "GESTURE CONFIDENCE - ALL 11 GESTURES", C_MUTED);
     let best = if snap.hand_valid {
-        (0..5).max_by(|&a, &b| snap.probs[a].partial_cmp(&snap.probs[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0)
+        (0..NUM_POSES).max_by(|&a, &b| {
+            snap.pose_probs[a].partial_cmp(&snap.pose_probs[b]).unwrap_or(std::cmp::Ordering::Equal)
+        }).unwrap_or(0)
     } else {
         255
     };
     let bx = lay.bars_x;
     let bw = lay.bars_w;
-    for i in 0..5 {
+    for i in 0..NUM_POSES {
         let y = lay.bars_y0 + i as i32 * 18;
-        let p = if snap.hand_valid { snap.probs[i].clamp(0.0, 1.0) } else { 0.0 };
+        let p = if snap.hand_valid { snap.pose_probs[i].clamp(0.0, 1.0) } else { 0.0 };
         let active = i == best;
         let label_color = if active { C_TEXT } else { C_MUTED };
         draw_text(hdc, if active { fonts.body_bold } else { fonts.tiny }, left + 4, y - 1, POSE_NAMES[i], label_color);
@@ -1101,10 +1105,19 @@ unsafe fn draw_panel(
     draw_text(hdc, fonts.tiny, px + 1, 177, &gesture_func_text(snap), C_MUTED);
 
     // Live info.
-    let hand_line = if snap.hand_valid { "Hand: detected" } else { "Hand: not detected" };
+    let hand_line = match (snap.hand_valid, snap.hand_side) {
+        (true, Some(HandSide::Right)) => "Hand: RIGHT hand detected",
+        (true, Some(HandSide::Left)) => "Hand: LEFT hand detected",
+        (true, _) => "Hand: detected",
+        _ => "Hand: not detected",
+    };
     let hand_color = if snap.hand_valid { C_GREEN } else { C_MUTED };
     draw_text(hdc, fonts.small, px + 1, 196, hand_line, hand_color);
-    let pose_prob = if snap.hand_valid { snap.probs.iter().cloned().fold(0.0f32, f32::max) * 100.0 } else { 0.0 };
+    let pose_prob = if snap.hand_valid {
+        snap.pose_probs.iter().cloned().fold(0.0f32, f32::max) * 100.0
+    } else {
+        0.0
+    };
     draw_text(
         hdc, fonts.small, px + 1, 196 + 17,
         &format!("Speed: {:.1} fps    Gesture match: {:.0}%", snap.fps, pose_prob),
@@ -1218,8 +1231,21 @@ unsafe fn draw_panel(
         &format!("Fast search (half palm checks): {}", if s.fast_search { "ON" } else { "OFF" }),
         if s.fast_search { C_BTN_ON } else { C_BTN }, hover == Some(ID_FAST), hits,
     );
+    // Row 14: which hand controls the mouse (the other hand is ignored).
+    button(
+        hdc, fonts.small, ID_HAND, full(ry(14)),
+        &format!("Hand to use: {}", s.hand_side.label()),
+        if s.hand_side == HandSide::Either { C_BTN } else { C_BTN_ON },
+        hover == Some(ID_HAND), hits,
+    );
+    // Row 15: beep when control turns ON or OFF.
+    button(
+        hdc, fonts.small, ID_BEEP, full(ry(15)),
+        &format!("Beep when ON / OFF: {}", if s.beep { "ON" } else { "OFF" }),
+        if s.beep { C_BTN_ON } else { C_BTN }, hover == Some(ID_BEEP), hits,
+    );
 
-    let rows_bottom = ry(14);
+    let rows_bottom = ry(16);
     let div2 = rows_bottom + 6;
     fill_rect(hdc, px, div2, px + pw, div2 + 1, C_PANEL2);
 
@@ -1636,6 +1662,14 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
         }
         ID_FAST => {
             s.fast_search = !s.fast_search;
+            st.handle.update_settings(s);
+        }
+        ID_HAND => {
+            s.hand_side = s.hand_side.next();
+            st.handle.update_settings(s);
+        }
+        ID_BEEP => {
+            s.beep = !s.beep;
             st.handle.update_settings(s);
         }
         ID_CAL => {

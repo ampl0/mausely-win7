@@ -8,6 +8,7 @@ use tract_onnx::prelude::*;
 use tract_onnx::tract_core::model::TypedRunnableModel;
 
 use crate::geometry::{normalize_radians, Landmarks, RotatedRect, Vec2, Vec3, NUM_LANDMARKS};
+use crate::settings::HandSide;
 
 pub type Plan = std::sync::Arc<TypedRunnableModel>;
 
@@ -302,6 +303,13 @@ pub struct HandLandmarks {
     pub world: Landmarks,
 }
 
+impl HandLandmarks {
+    /// Hand side from the model handedness score (above 0.5 = right hand).
+    pub fn side(&self) -> HandSide {
+        HandSide::from_score(self.handedness)
+    }
+}
+
 pub fn landmarks_to_roi(lm: &Landmarks) -> RotatedRect {
     const PARTIAL: [usize; 12] = [0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18];
     let p0 = Vec2::new(lm[0].x, lm[0].y);
@@ -416,6 +424,8 @@ pub struct HandTracker {
     /// Fast search: when no hand is tracked, run the (expensive) palm detector
     /// only on every 2nd frame. Cuts the CPU load while searching in half.
     pub fast_search: bool,
+    /// Which hand to use. When set, a hand of the other side is ignored.
+    pub hand_side: HandSide,
     lost_frames: u32,
 }
 impl HandTracker {
@@ -425,7 +435,7 @@ impl HandTracker {
             landmarker: HandLandmarker::load(landmark_path)?,
             tracking: false, roi: RotatedRect::default(),
             presence_threshold: 0.5, palm_score_threshold: 0.5,
-            fast_search: true, lost_frames: 0,
+            fast_search: true, hand_side: HandSide::Either, lost_frames: 0,
         })
     }
     pub fn reset(&mut self) { self.tracking = false; self.lost_frames = 0; }
@@ -434,17 +444,19 @@ impl HandTracker {
         let palms = self.palm.detect(frame, self.palm_score_threshold, 0.3);
         times.palm_ms += t0.elapsed().as_secs_f64() * 1000.0;
         times.ran_palm = true;
-        let palm = palms.first()?;
-        let roi = palm_to_roi(palm);
-        let t1 = std::time::Instant::now();
-        let lm = self.landmarker.run(frame, &roi);
-        times.landmark_ms += t1.elapsed().as_secs_f64() * 1000.0;
-        match lm {
-            Some(lm) if lm.presence >= self.presence_threshold => {
-                Some(HandResult { valid: true, tracked: false, lm: Some(lm), roi })
+        // Try each palm (best score first) until one is the chosen hand.
+        for palm in &palms {
+            let roi = palm_to_roi(palm);
+            let t1 = std::time::Instant::now();
+            let lm = self.landmarker.run(frame, &roi);
+            times.landmark_ms += t1.elapsed().as_secs_f64() * 1000.0;
+            if let Some(lm) = lm {
+                if lm.presence >= self.presence_threshold && self.hand_side.allows(lm.handedness) {
+                    return Some(HandResult { valid: true, tracked: false, lm: Some(lm), roi });
+                }
             }
-            _ => None,
         }
+        None
     }
     pub fn process(&mut self, frame: &Frame, times: &mut TrackerTimes) -> HandResult {
         *times = TrackerTimes::default();
@@ -454,7 +466,7 @@ impl HandTracker {
             let lm = self.landmarker.run(frame, &self.roi);
             times.landmark_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if let Some(lm) = lm {
-                if lm.presence >= self.presence_threshold {
+                if lm.presence >= self.presence_threshold && self.hand_side.allows(lm.handedness) {
                     r.valid = true;
                     r.tracked = true;
                     r.lm = Some(lm);

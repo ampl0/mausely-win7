@@ -314,3 +314,22 @@ fn geometric_gesture_overrides_when_assigned() {
     assert_eq!(e.func(), Some(Func::LeftClick));
     assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown));
 }
+
+#[test]
+fn hand_side_and_beep_settings_round_trip() {
+    use mausely_core::settings::{HandSide, Settings};
+    let mut s = Settings::default();
+    assert_eq!(s.hand_side, HandSide::Either);
+    assert!(s.beep);
+    s.hand_side = HandSide::Left;
+    s.beep = false;
+    let back = Settings::from_ini(&s.to_ini());
+    assert_eq!(back.hand_side, HandSide::Left);
+    assert!(!back.beep);
+    assert_eq!(HandSide::from_key("RIGHT"), Some(HandSide::Right));
+    assert!(HandSide::Right.allows(0.99));
+    assert!(!HandSide::Right.allows(0.01));
+    assert!(HandSide::Either.allows(0.01));
+    assert_eq!(HandSide::Either.next(), HandSide::Right);
+    assert_eq!(HandSide::from_score(0.2), HandSide::Left);
+}

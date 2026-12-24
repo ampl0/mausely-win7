@@ -12,9 +12,9 @@ use mausely_core::classifier::GestureClassifier;
 use mausely_core::features::compute_features;
 use mausely_core::geometric;
 use mausely_core::geometry::{Landmarks, Vec2};
-use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose, MODEL_POSES, NUM_POSES};
+use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose, PoseProbs, MODEL_POSES, NUM_POSES};
 use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
-use mausely_core::settings::{self, PointerMode, Settings};
+use mausely_core::settings::{self, HandSide, PointerMode, Settings};
 use mausely_core::smoother::{OneEuroFilter, Stabilizer};
 use mausely_core::tap::TapClicker;
 use mausely_core::vision::{Frame, HandTracker, TrackerTimes};
@@ -36,6 +36,12 @@ pub struct Snapshot {
     pub landmarks: Option<Landmarks>,
     pub hand_valid: bool,
     pub probs: [f32; 5],
+    /// Percent input of all 11 gestures (5 model + 6 geometry) for the bars.
+    pub pose_probs: PoseProbs,
+    /// Side of the hand that is tracked now (None = no hand).
+    pub hand_side: Option<HandSide>,
+    /// Model handedness score of the tracked hand (0..1, > 0.5 = right).
+    pub handedness: f32,
     pub pose: Option<Pose>,
     /// Function assigned to the current gesture.
     pub func: Option<Func>,
@@ -87,6 +93,9 @@ impl Default for Snapshot {
             landmarks: None,
             hand_valid: false,
             probs: [0.0; 5],
+            pose_probs: [0.0; NUM_POSES],
+            hand_side: None,
+            handedness: 0.0,
             pose: None,
             func: None,
             control_on: false,
@@ -291,6 +300,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     cur.test_mode = false;
     cur.sanitize();
     tracker.fast_search = cur.fast_search;
+    tracker.hand_side = cur.hand_side;
     let dbl_us = win7::double_click_us();
 
     let mut tap_clicker = TapClicker::new();
@@ -331,6 +341,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             let _ = ns.save(&path);
             cur = ns;
             tracker.fast_search = cur.fast_search;
+            tracker.hand_side = cur.hand_side;
             engine.set_config(cur.gesture_config(dbl_us));
             let (c, b) = cur.smooth_params();
             smooth.set_params(c, b);
@@ -426,6 +437,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             if !test_mode {
                 win7::inject(&a);
             }
+            if cur.beep {
+                win7::beep(engine.enabled());
+            }
             if console {
                 println!(
                     "\n[{}] control {}",
@@ -468,6 +482,8 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         let mut engine_probs = [0.0f32; NUM_POSES];
         let mut hand_valid = false;
         let mut landmarks: Option<Landmarks> = None;
+        let mut hand_side: Option<HandSide> = None;
+        let mut handedness = 0.0f32;
         let mut index_tip: Option<Vec2> = None;
         let mut index_ratio: Option<f32> = None;
         let mut raw_target: Option<Vec2> = None;
@@ -476,6 +492,8 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             if hand.valid {
                 hand_valid = true;
                 landmarks = Some(lm.image);
+                hand_side = Some(lm.side());
+                handedness = lm.handedness;
                 model_probs = classifier.classify(&compute_features(&lm.world));
                 if cur.smart_scroll {
                     // Hand geometry keeps the V sign (scroll) apart from pinch middle.
@@ -657,6 +675,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             if !test_mode {
                 win7::inject(&a);
             }
+            if cur.beep {
+                win7::beep(engine.enabled());
+            }
             if console {
                 println!(
                     "\n[{}] control {}",
@@ -666,8 +687,13 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             }
         }
         hotkey_was_down = down;
-        if eo.toggled && console {
-            println!("\n[{}] control (fist)", if engine.enabled() { "ON" } else { "OFF" });
+        if eo.toggled {
+            if cur.beep {
+                win7::beep(engine.enabled());
+            }
+            if console {
+                println!("\n[{}] control (fist)", if engine.enabled() { "ON" } else { "OFF" });
+            }
         }
 
         frames += 1;
@@ -677,6 +703,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.landmarks = landmarks;
             s.hand_valid = hand_valid;
             s.probs = model_probs;
+            s.pose_probs = engine_probs;
+            s.hand_side = hand_side;
+            s.handedness = handedness;
             s.pose = engine.pose();
             s.func = engine.func();
             s.control_on = engine.enabled();
@@ -711,10 +740,21 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 Some(p) => POSE_NAMES[p as usize],
                 None => "no hand",
             };
+            let hand = match (hand_valid, hand_side) {
+                (true, Some(HandSide::Right)) => "RIGHT",
+                (true, Some(HandSide::Left)) => "LEFT",
+                (true, _) => "?",
+                _ => "none",
+            };
+            let mut all = String::new();
+            for i in 0..NUM_POSES {
+                if i > 0 { all.push_str(" | "); }
+                all.push_str(&format!("{} {:.0}%", POSE_NAMES[i], engine_probs[i].clamp(0.0, 1.0) * 100.0));
+            }
             println!(
                 "[{:.1} fps] hand={} pose={} control={} track={:.0}ms (palm {:.0}ms, lm {:.0}ms) cursor=({:.0},{:.0})",
                 fps,
-                hand_valid,
+                hand,
                 pose,
                 if engine.enabled() { "ON" } else { "OFF" },
                 times.palm_ms + times.landmark_ms,
@@ -723,6 +763,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 cursor.x,
                 cursor.y
             );
+            println!("  gestures: {all}");
             last_status = std::time::Instant::now();
         }
     }

@@ -21,6 +21,56 @@ pub enum PointerMode {
     Palm,
 }
 
+/// Which hand controls the mouse. The other hand is ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandSide {
+    /// Right or left hand (whichever is seen).
+    #[default]
+    Either,
+    Left,
+    Right,
+}
+
+impl HandSide {
+    pub fn next(self) -> HandSide {
+        match self {
+            HandSide::Either => HandSide::Right,
+            HandSide::Right => HandSide::Left,
+            HandSide::Left => HandSide::Either,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            HandSide::Either => "any",
+            HandSide::Left => "left",
+            HandSide::Right => "right",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            HandSide::Either => "ANY HAND",
+            HandSide::Left => "LEFT HAND",
+            HandSide::Right => "RIGHT HAND",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<HandSide> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" | "either" | "both" => Some(HandSide::Either),
+            "left" => Some(HandSide::Left),
+            "right" => Some(HandSide::Right),
+            _ => None,
+        }
+    }
+    /// Hand side from the model handedness score (above 0.5 = right hand).
+    pub fn from_score(score: f32) -> HandSide {
+        if score > 0.5 { HandSide::Right } else { HandSide::Left }
+    }
+    /// True when a hand with this handedness score is the chosen hand.
+    pub fn allows(self, score: f32) -> bool {
+        self == HandSide::Either || self == HandSide::from_score(score)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub pointer: PointerMode,
@@ -46,6 +96,10 @@ pub struct Settings {
     pub dwell_ms: u16,
     /// Fast search: run the palm detector on every 2nd frame when no hand is seen.
     pub fast_search: bool,
+    /// Which hand to use (the other hand is ignored).
+    pub hand_side: HandSide,
+    /// Beep when control turns ON or OFF.
+    pub beep: bool,
     /// Working area of the picture in mirrored normalized coordinates.
     pub region: ActiveRegion,
     /// Function assigned to each of the 5 gesture classes of the model
@@ -72,6 +126,8 @@ impl Default for Settings {
             dwell_click: true,
             dwell_ms: 900,
             fast_search: true,
+            hand_side: HandSide::Either,
+            beep: true,
             region: ActiveRegion::default(),
             funcs: DEFAULT_FUNCS,
             test_mode: false,
@@ -233,6 +289,14 @@ impl Settings {
                 "fast_search" => {
                     s.fast_search = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
                 }
+                "hand_side" => {
+                    if let Some(h) = HandSide::from_key(v) {
+                        s.hand_side = h;
+                    }
+                }
+                "beep" => {
+                    s.beep = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                }
                 "region_x0" => { if let Ok(x) = v.parse::<f32>() { s.region.x0 = x; } }
                 "region_y0" => { if let Ok(y) = v.parse::<f32>() { s.region.y0 = y; } }
                 "region_x1" => { if let Ok(x) = v.parse::<f32>() { s.region.x1 = x; } }
@@ -246,7 +310,7 @@ impl Settings {
 
     pub fn to_ini(&self) -> String {
         let mut out = format!(
-            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nfist_hold_ms={}\nscroll_speed={}\ndrag_level={}\nsmart_scroll={}\ntap_click={}\ndwell_click={}\ndwell_ms={}\nfast_search={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\n",
+            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nfist_hold_ms={}\nscroll_speed={}\ndrag_level={}\nsmart_scroll={}\ntap_click={}\ndwell_click={}\ndwell_ms={}\nfast_search={}\nhand_side={}\nbeep={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\n",
             match self.pointer {
                 PointerMode::IndexTip => "index",
                 PointerMode::Palm => "palm",
@@ -262,6 +326,8 @@ impl Settings {
             if self.dwell_click { 1 } else { 0 },
             self.dwell_ms,
             if self.fast_search { 1 } else { 0 },
+            self.hand_side.key(),
+            if self.beep { 1 } else { 0 },
             self.region.x0,
             self.region.y0,
             self.region.x1,
