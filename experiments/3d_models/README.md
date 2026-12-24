@@ -53,3 +53,76 @@ and `victory.jpg` in a `photos/` folder (they are not copied into this branch).
 - WiLoR's own license and the MANO model license apply to the weights.
 - A light 3D model that runs well on an old Windows 7 CPU was not found.
   Next try: export WiLoR to ONNX and measure; likely still several seconds.
+
+---
+
+## Round 2: light 3D models (found one, trained one, optimized)
+
+Goal: a 3D hand model that is light enough for old PCs (not WiLoR's 2.6 GB).
+
+### MobileHand — found, works, best light 3D model here
+
+[gmntu/mobilehand](https://github.com/gmntu/mobilehand) (ICONIP 2020):
+MobileNetV3-small + 3-step iterative regressor -> MANO parameters -> 21 3D
+joints + 778 mesh vertices. Not MediaPipe. Weights 15 MB
+(`hmr_model_freihand_auc.pth`, right hand). Needs `MANO_RIGHT.pkl` (same file
+as WiLoR) and the `wilor_shim/chumpy` stand-in on new Python.
+
+| Test (CPU, this VM) | Time | Result |
+|---|---|---|
+| Full PyTorch forward (net + MANO mesh) | 20-30 ms / photo | palm 86-89 mm, 778 vertices |
+| Neural net only, ONNX fp32 224x224 (5.55 MB) | 2.6-5.5 ms (onnxruntime) | PA-MPJPE vs WiLoR: 5.2 / 7.9 / 14.4 mm (victory / pointing / fist), mean 9.18 mm |
+| Same ONNX in pure-Rust tract (Win7 path, no DLL) | 31.5 ms / frame | loads and runs, output 39 params |
+| ONNX INT8 (1.68 MB) | 27 ms (slower!) | PA-MPJPE 11.98 mm |
+| ONNX at 160x160 / 128x128 | 3.3 / 2.85 ms | PA-MPJPE 13.9 / 15.1 mm (worse) |
+
+So the best model is: **MobileHand ONNX 224x224 fp32, 5.55 MB**, ~2.6-5.5 ms
+for the network. INT8 and smaller inputs lose more accuracy than they save.
+
+Still needed to put it in the EXE:
+- A hand detector + crop for the 224x224 input. The RTMDet-nano hand ONNX
+  from rtmlib fails in tract (`TopK_587` in its baked NMS). A detector
+  without baked NMS, or using the 2D keypoints box, is the next step.
+- The MANO layer (get 21 3D joints from the 39 params): plain matrix math
+  (linear blend skinning), about 150 lines in Rust; no model weights needed
+  beyond MANO_RIGHT.pkl (~3.8 MB).
+- Left hands: run the mirrored crop (the model is trained on right hands).
+- License: the MobileHand repo has NO license file. Its 15 MB weights and
+  the exported ONNX are NOT in this repo; ask the authors before shipping.
+
+### Our own tiny 2D -> 3D lifter — tried, not good enough on real photos
+
+`lifter/train_lifter.py`: 42 canonical 2D features -> MLP -> 63 canonical 3D
+values; trained only on synthetic kinematic hands (60k samples, 5 gesture
+classes + random poses, random 3D rotation, mirror, noise).
+- hidden 128: 30,143 params, 121 KB ONNX, 0.016 ms / call, synthetic
+  validation PA-MPJPE 9.66 mm. hidden 256: 92,991 params, 364 KB, 9.56 mm.
+- Real photos (2D from RTMPose-m, reference WiLoR 3D): PA-MPJPE 6.84 mm vs
+  7.16 mm for flat 2D (z=0) — no real gain; predicted depth range 0.01-0.03
+  palm against 0.57-0.72 palm in WiLoR. The network collapses to a flat hand
+  because the 2D keypoints alone do not contain reliable depth and our
+  synthetic noise does not match real 2D errors. Not usable for depth.
+  To work it needs real (2D, 3D) pairs (for example RTMPose 2D + WiLoR 3D on
+  many real photos); only 3 photos are available here.
+
+### Files (round 2)
+
+- `mobilehand/run_mobilehand.py` — MobileHand on the 3 photos, PA-MPJPE vs
+  WiLoR, ONNX export of encoder + regressor.
+- `mobilehand/optimize_mobilehand.py` — input sizes 224/160/128, INT8,
+  timings and accuracy.
+- `lifter/` — our tiny lifter: `common.py`, `train_lifter.py`,
+  `eval_pipeline.py`, `out/hand_lifter_128.onnx` + weights text + metrics.
+- `results/mobilehand.json`, `results/mobilehand_optimize.json`,
+  `results/lifter_eval.json`.
+
+Setup for MobileHand (weights not in git):
+
+```
+git clone --depth 1 https://github.com/gmntu/mobilehand /tmp/mobilehand
+cp /path/to/MANO_RIGHT.pkl /tmp/mobilehand/model/
+# /tmp/venv-wilor has torch 2.5.1 CPU, onnx, onnxruntime, opencv-headless, dill
+MOBILEHAND_DIR=/tmp/mobilehand python mobilehand/run_mobilehand.py
+MOBILEHAND_DIR=/tmp/mobilehand python mobilehand/optimize_mobilehand.py
+python lifter/train_lifter.py && python lifter/eval_pipeline.py
+```

@@ -1,0 +1,2 @@
+hidden=128 params=30143 val_pa_mpjpe_mm=9.599 onnx_bytes=121386
+hidden=256 params=92991 val_pa_mpjpe_mm=9.557 onnx_bytes=372778

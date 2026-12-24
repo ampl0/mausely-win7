@@ -1,0 +1,25 @@
+{
+ "note": "neutral network part only (encoder + regressor); MANO layer not timed here",
+ "results": {
+  "224_fp32": {
+   "onnx_bytes": 5547932,
+   "ms_net": 5.51,
+   "pa_mpjpe_mm_vs_wilor": 9.18
+  },
+  "224_int8": {
+   "onnx_bytes": 1677703,
+   "ms_net": 27.04,
+   "pa_mpjpe_mm_vs_wilor": 11.98
+  },
+  "160_fp32": {
+   "onnx_bytes": 5547932,
+   "ms_net": 3.33,
+   "pa_mpjpe_mm_vs_wilor": 13.93
+  },
+  "128_fp32": {
+   "onnx_bytes": 5547932,
+   "ms_net": 2.85,
+   "pa_mpjpe_mm_vs_wilor": 15.14
+  }
+ }
+}
