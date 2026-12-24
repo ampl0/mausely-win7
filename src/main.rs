@@ -12,7 +12,10 @@
 //!
 //! Gestures: open hand = move, thumb+index = left click/drag,
 //! thumb+middle = right click, V sign = scroll, hold fist 1 s = pause/resume.
-//! Ctrl+Alt+M also pauses/resumes.
+//! No pinch needed: dip the index finger (tap click) or rest the pointer
+//! still (dwell click) to left click.
+//! Extra gestures (thumbs up, thumbs down, rock, call me, three, four) can be
+//! assigned to any function in the GUI. Ctrl+Alt+M also pauses/resumes.
 
 use std::path::{Path, PathBuf};
 
@@ -71,10 +74,17 @@ fn run_image(models: &Path, image: &str) {
                 }
                 None => "?",
             };
+            let geo = mausely_core::geometric::classify(&lm.world);
+            let geo_txt = match mausely_core::geometric::top(&geo) {
+                Some((i, c)) if c >= 0.5 => {
+                    format!(" geo={} ({:.2})", mausely_core::geometric::GEO_NAMES[i], c)
+                }
+                _ => String::new(),
+            };
             println!(
-                "{}: valid={} presence={:.3} palm_m={:.3} pose={} total={:.1}ms (palm {:.1}ms, lm {:.1}ms)",
+                "{}: valid={} presence={:.3} palm_m={:.3} pose={}{} total={:.1}ms (palm {:.1}ms, lm {:.1}ms)",
                 image, r.valid, lm.presence,
-                (lm.world[9] - lm.world[0]).len(), pose, ms, times.palm_ms, times.landmark_ms
+                (lm.world[9] - lm.world[0]).len(), pose, geo_txt, ms, times.palm_ms, times.landmark_ms
             );
         }
         _ => { println!("{image}: NO HAND ({ms:.1}ms)"); std::process::exit(1); }
@@ -186,6 +196,10 @@ fn main() {
             println!("  mausely --image photo.jpg   test tracking + gestures on a photo");
             println!("  mausely --selftest | --benchmark [N]");
             println!("  mausely --help              show this help");
+            println!();
+            println!("Gestures: 5 AI model classes + 6 geometry classes (thumbs up/down, rock,");
+            println!("call me, three, four). Click without pinch: dip the index finger, or rest");
+            println!("the pointer still (dwell click). Both can be changed in the GUI.");
         }
         Some(other) => { eprintln!("unknown option: {other} (try --help)"); std::process::exit(2); }
     }

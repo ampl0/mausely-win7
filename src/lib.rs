@@ -6,11 +6,14 @@
 
 pub mod classifier;
 pub mod features;
+pub mod geometric;
 pub mod geometry;
 pub mod gesture;
+pub mod gesture_net;
 pub mod mouse;
 pub mod settings;
 pub mod smoother;
+pub mod tap;
 pub mod vision;
 #[cfg(windows)]
 pub mod camera;
@@ -29,7 +32,7 @@ pub fn now_us() -> i64 {
 /// Weights can be loaded from a flat binary exported from the upstream ONNX model.
 pub mod mlp {
     use crate::features::{FeatureVector, NUM_FEATURES};
-    use crate::gesture::{PoseProbs, NUM_POSES};
+    use crate::gesture::{ModelProbs, MODEL_POSES};
 
     #[derive(Clone, Debug, Default)]
     pub struct Mlp {
@@ -64,8 +67,8 @@ pub mod mlp {
             Ok(Self { in_dim, hidden, out_dim, w1, b1, w2, b2 })
         }
 
-        pub fn classify(&self, features: &FeatureVector) -> PoseProbs {
-            let mut probs = [0.0f32; NUM_POSES];
+        pub fn classify(&self, features: &FeatureVector) -> ModelProbs {
+            let mut probs = [0.0f32; MODEL_POSES];
             let mut h = vec![0.0f32; self.hidden];
             for j in 0..self.hidden {
                 let mut s = self.b1[j];
@@ -74,7 +77,7 @@ pub mod mlp {
                 }
                 h[j] = s.max(0.0);
             }
-            for k in 0..self.out_dim.min(NUM_POSES) {
+            for k in 0..self.out_dim.min(MODEL_POSES) {
                 let mut s = self.b2[k];
                 for j in 0..self.hidden {
                     s += self.w2[k * self.hidden + j] * h[j];
@@ -121,18 +124,24 @@ pub fn selftest() -> Result<(), String> {
     if !out.x.is_finite() || out.x <= 0.0 || out.x > 100.0 { return Err("one euro wrong".into()); }
 
     // 4. Gesture engine: pinch emits LeftDown, release emits LeftUp, click rewinds.
+    let p5 = |a: [f32; 5]| -> crate::gesture::PoseProbs {
+        let mut p = [0.0f32; crate::gesture::NUM_POSES];
+        p[..5].copy_from_slice(&a);
+        p
+    };
     let mut e = GestureEngine::new();
+    e.set_config(crate::gesture::GestureConfig { dwell_click: false, ..Default::default() });
     let mut dummy = Vec::new();
     e.set_enabled(true, &mut dummy);
-    let move_in = |t: i64, x: f32| EngineInput { time_us: t, hand_present: true, probs: [0.95, 0.02, 0.01, 0.01, 0.01], cursor: Vec2::new(x, 100.0) };
+    let move_in = |t: i64, x: f32| EngineInput { time_us: t, hand_present: true, probs: p5([0.95, 0.02, 0.01, 0.01, 0.01]), cursor: Vec2::new(x, 100.0) };
     e.update(&move_in(0, 100.0));
     e.update(&move_in(33_000, 200.0));
-    let pinch_in = EngineInput { time_us: 66_000, hand_present: true, probs: [0.02, 0.95, 0.01, 0.01, 0.01], cursor: Vec2::new(400.0, 100.0) };
+    let pinch_in = EngineInput { time_us: 66_000, hand_present: true, probs: p5([0.02, 0.95, 0.01, 0.01, 0.01]), cursor: Vec2::new(400.0, 100.0) };
     e.update(&pinch_in);
     let o = e.update(&EngineInput { time_us: 70_000, ..pinch_in });
     if e.pose() != Some(Pose::PinchIndex) { return Err("pinch not entered".into()); }
     if !o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown) { return Err("no LeftDown".into()); }
-    let rel = EngineInput { time_us: 99_000, hand_present: true, probs: [0.95, 0.02, 0.01, 0.01, 0.01], cursor: Vec2::new(400.0, 100.0) };
+    let rel = EngineInput { time_us: 99_000, hand_present: true, probs: p5([0.95, 0.02, 0.01, 0.01, 0.01]), cursor: Vec2::new(400.0, 100.0) };
     let mut released = e.update(&rel).actions;
     released.extend(e.update(&EngineInput { time_us: 105_000, ..rel }).actions);
     if !released.iter().any(|a| a.kind == MouseActionType::LeftUp) { return Err("no LeftUp".into()); }

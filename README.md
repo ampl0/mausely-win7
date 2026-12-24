@@ -53,13 +53,39 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
 
 Default gesture → function assignment (every row can be changed in the window):
 
-| Model gesture | Default function |
+| Gesture | Default function |
 |---|---|
 | OPEN HAND | Move pointer (index fingertip, or palm centre if selected) |
 | PINCH INDEX | Left click; keep pinching and move to drag |
 | PINCH MIDDLE | Right click |
-| SCROLL | Scroll wheel |
+| SCROLL (V sign) | Scroll wheel |
 | FIST held (default 0.8 s) | Pause / resume control |
+| THUMBS UP, THUMBS DOWN, ROCK, CALL ME, THREE, FOUR | Off (give them any function in the window) |
+
+### Click without pinch
+
+You do not have to pinch to click:
+
+- **Tap click** (default ON): while the pointer is moving, dip the index finger
+  like tapping a mouse button. A quick dip and release is one clean left
+  click. Hold the dip to drag, release the finger to drop. No pinch needed.
+- **Dwell click** (default ON, 0.9 s): park the pointer on a target and keep
+  the hand still. The amber bar in the status box fills, then one left click
+  fires. Move the hand away to arm the next click (resting clicks only once).
+- Or assign **THUMBS UP** to Left click (and e.g. **THUMBS DOWN** to Right
+  click) in the gesture list.
+
+Both click helpers can be turned OFF in the settings; pinch clicks keep
+working as before.
+
+### More gestures than the 5 model classes
+
+The AI model has 5 classes. Six more classic signs are detected from the 21
+hand landmarks by fast geometry checks (no extra model, no extra cost):
+THUMBS UP, THUMBS DOWN, ROCK, CALL ME (shaka), THREE, FOUR. They are listed in
+the GESTURES section and start OFF; click a button to give one a function.
+A geometric gesture only takes over when its function is not Off, so an open
+hand stays the model's MOVE gesture.
 
 Other commands:
 ```
@@ -92,11 +118,17 @@ saved in `mausely.ini` next to the EXE and load again on the next start.
 | Reset area | Back to the default middle area of the picture. |
 | Pause video (freeze) | Stops the camera and the preview, turns control off and releases every mouse button. Click again to resume. |
 | Test mode: ON (fake mouse circle) | The real mouse is NOT moved. The left side shows a fake screen with a drawn circle, LEFT / RIGHT state and the last action, and a matching circle floats over the desktop at the fake pointer position. |
-| Gesture buttons (OPEN HAND ... FIST) | Every model gesture in the list can be assigned to a function: Move pointer, Left click, Right click, Scroll wheel, Pause / resume, or Off (ignored). Click a button to cycle its function. |
+| Tap click: ON / OFF | Left click by dipping the index finger (quick dip = click, hold = drag). |
+| Dwell click: ON / OFF | Left click by resting the pointer still for the dwell time. |
+| Dwell click time - / + (0.3 .. 3.0 s) | How long the pointer must stay still before a dwell click. |
+| Fast search: ON / OFF | Run the palm detector on every 2nd frame only while no hand is seen (halves the search CPU load). |
+| Gesture buttons (OPEN HAND ... FOUR) | Every gesture in the list can be assigned to a function: Move pointer, Left click, Right click, Scroll wheel, Pause / resume, or Off (ignored). Click a button to cycle its function. |
 
-The model has 5 gestures (OPEN HAND, PINCH INDEX, PINCH MIDDLE, SCROLL, FIST).
-Each one can run any of 6 functions (move, left click, right click, scroll,
-pause/resume, off), so there are 6 x 5 = 30 assignments to choose from.
+The model has 5 gesture classes (OPEN HAND, PINCH INDEX, PINCH MIDDLE,
+SCROLL, FIST) and geometry adds 6 signs (THUMBS UP, THUMBS DOWN, ROCK, CALL
+ME, THREE, FOUR). Each of the 11 gestures can run any of 6 functions (move,
+left click, right click, scroll, pause/resume, off), so there are 66
+assignments to choose from.
 
 While calibrating, gestures are paused and the pointer is frozen. The pointer
 stays inside the calibrated area. The green outline on the camera picture
@@ -109,10 +141,21 @@ block the mouse) and never appears outside test mode.
   `x86_64-win7-windows-gnu` and `i686-win7-windows-gnu`; `rust-lld` + MinGW
   import libraries. (Anthropic's Rattle is Linux x86-64 only, so it cannot
   target Windows 7.)
-- **tract-onnx** runs all ONNX models in pure Rust. No `onnxruntime.dll`
+- **tract-onnx** runs the ONNX vision models in pure Rust. No `onnxruntime.dll`
   (official ORT prebuilt binaries dropped Windows 7 after 1.11.1).
-  Models: MediaPipe palm detection + hand landmarks (OpenCV Zoo, Apache-2.0),
-  `gesture_mlp.onnx` and `smoother.onnx` from mausely.
+  Models: MediaPipe palm detection + hand landmarks (OpenCV Zoo, Apache-2.0).
+- **Gesture MLP baked into the EXE** (idea from weird-silicon `03-lop3-net`):
+  the 7.4k weights of the gesture classifier are compiled into
+  `src/gesture_net.rs`, so there is no `gesture_mlp.onnx` to load and no ONNX
+  runtime call per frame. Regenerate with `tools/export_gesture_net.py`.
+  `gesture_mlp.onnx` and `smoother.onnx` are still shipped for the parity
+  check (`cargo run --example parity`).
+- **6 extra gestures from hand geometry** (`src/geometric.rs`): thumbs up/down,
+  rock, call me, three, four. Zero inference cost; only used when assigned.
+- **Tap click** (`src/tap.rs`) and **dwell click** (`src/gesture.rs`): left
+  click without a pinch (index finger dip, or rest the pointer still).
+  Gesture ideas checked from open GitHub projects: alexandriax/pawvis,
+  Gymnott1/airmouse, L-ubu/Skeleton_Engine, Khansuhai/hand-gesture-control.
 - **Media Foundation** SourceReader for the camera (RGB32).
 - `vendor/windows-result`: small local patch so the `windows` crate does not
   import `RoOriginateErrorW` from WinRT (not present on Windows 7).
@@ -134,7 +177,17 @@ Verified on Linux:
   - `fist.jpg` → FIST (0.95), `pointing_up.jpg` → MOVE (0.96),
     `victory.jpg` → SCROLL (0.86); presence 0.99; palm size 0.09 m.
 - PE import check: both EXEs use subsystem 6.0 and only Windows 7 DLLs.
-- Core logic selftest passes.
+- Core logic selftest passes. `cargo test --offline`: 14 integration tests +
+  unit tests in `geometric`, `tap`, `gesture_net` all pass.
+- Baked classifier matches `gesture_mlp.onnx` (tract) exactly on the test
+  photos (`cargo run --example parity`: max diff 0.000000); on this VM one
+  call takes 4.6 µs baked vs 8.3 µs through tract.
+- Faster model check: the MediaPipe "hand_landmark_lite" ONNX from GitHub
+  (Daming-TF/Mediapipe-hands) is the same 1.01M-parameter network with NCHW
+  input (6.6 ms vs 7.4 ms in onnxruntime, same accuracy family), so it is not
+  shipped; the app instead skips every 2nd palm detection while searching and
+  runs the classifier without tract. `HandDet.onnx` (302k) failed to load
+  (shape error) and uses a different anchor layout.
 
 Not verified yet (no Windows 7 machine in the build environment):
 

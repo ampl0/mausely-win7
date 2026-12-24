@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use mausely_core::geometry::Vec2;
-use mausely_core::gesture::{Func, FUNC_NAMES};
+use mausely_core::gesture::{Func, FUNC_NAMES, NUM_POSES};
 use mausely_core::settings::PointerMode;
 use crate::live::{self, LiveHandle, Snapshot, POSE_NAMES};
 
@@ -291,8 +291,13 @@ const ID_SCROLL_PLUS: usize = 17;
 const ID_DRAG_MINUS: usize = 18;
 const ID_DRAG_PLUS: usize = 19;
 const ID_SMART: usize = 20;
-/// First ID of the five gesture-function buttons (OPEN HAND..FIST).
-const ID_GEST_BASE: usize = 30;
+const ID_TAP: usize = 21;
+const ID_DWELL: usize = 22;
+const ID_DWELL_MINUS: usize = 23;
+const ID_DWELL_PLUS: usize = 24;
+const ID_FAST: usize = 25;
+/// First ID of the gesture-function buttons (OPEN HAND .. FOUR).
+const ID_GEST_BASE: usize = 40;
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -472,10 +477,10 @@ fn compute_layout(cw: i32, _ch: i32) -> Layout {
     let pw = panel_w - 24;
     let status = Rect::new(px, 68, px + pw, 68 + 60);
     let row_y = 292;
-    let rows_bottom = row_y + 10 * ROW_H;
+    let rows_bottom = row_y + 14 * ROW_H;
     let gest_label_y = rows_bottom + 16;
     let gest_y = gest_label_y + 18;
-    let gest_bottom = gest_y + 5 * GEST_ROW_H;
+    let gest_bottom = gest_y + NUM_POSES as i32 * GEST_ROW_H;
     let hint = Rect::new(px, gest_bottom + 8, px + pw, gest_bottom + 8 + 38);
     let exit = Rect::new(px, hint.b + 6, px + pw, hint.b + 36);
     let panel = Rect::new(panel_x, panel_t, panel_x + panel_w, exit.b + 8);
@@ -1068,7 +1073,8 @@ unsafe fn draw_panel(
         RECT { left: sr.l, top: sr.t + 26, right: sr.r, bottom: sr.t + 44 },
         box_hint, rgb(232, 240, 248), DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
-    // Hold progress bar (starts / stops control) inside the status box.
+    // Hold progress bar inside the status box: white = fist hold (start/stop),
+    // amber = dwell click countdown.
     let bar = Rect::new(sr.l + 10, sr.b - 12, sr.r - 10, sr.b - 6);
     fill_round(hdc, bar.l, bar.t, bar.r, bar.b, 3, rgb(20, 26, 32));
     let fp = if snap.hand_valid && !calibrating && !snap.paused_video {
@@ -1076,10 +1082,16 @@ unsafe fn draw_panel(
     } else {
         0.0
     };
-    if fp > 0.01 {
-        let w = ((bar.r - bar.l) as f32 * fp).round() as i32;
+    let dp = if snap.hand_valid && !calibrating && !snap.paused_video {
+        snap.dwell_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (prog, prog_col) = if fp > 0.01 { (fp, C_TEXT) } else { (dp, C_AMBER) };
+    if prog > 0.01 {
+        let w = ((bar.r - bar.l) as f32 * prog).round() as i32;
         if w >= 4 {
-            fill_round(hdc, bar.l, bar.t, bar.l + w, bar.b, 3, C_TEXT);
+            fill_round(hdc, bar.l, bar.t, bar.l + w, bar.b, 3, prog_col);
         }
     }
 
@@ -1183,14 +1195,37 @@ unsafe fn draw_panel(
         &format!("Test mode (fake mouse circle): {}", if snap.test_mode { "ON" } else { "OFF" }),
         if snap.test_mode { C_BTN_ON } else { C_BTN }, hover == Some(ID_TEST), hits,
     );
+    // Row 10: tap click (dip the index finger).
+    button(
+        hdc, fonts.small, ID_TAP, full(ry(10)),
+        &format!("Tap click (dip index finger): {}", if s.tap_click { "ON" } else { "OFF" }),
+        if s.tap_click { C_BTN_ON } else { C_BTN }, hover == Some(ID_TAP), hits,
+    );
+    // Row 11: dwell click (rest the pointer still).
+    button(
+        hdc, fonts.small, ID_DWELL, full(ry(11)),
+        &format!("Dwell click (hold still to click): {}", if s.dwell_click { "ON" } else { "OFF" }),
+        if s.dwell_click { C_BTN_ON } else { C_BTN }, hover == Some(ID_DWELL), hits,
+    );
+    // Row 12: dwell time.
+    stepper_row(
+        hdc, fonts, hover, hits, px, pw, ry(12),
+        &format!("Dwell click time: {:.1} s", s.dwell_ms as f32 / 1000.0), ID_DWELL_MINUS, ID_DWELL_PLUS,
+    );
+    // Row 13: fast search (palm detector on every 2nd frame when no hand).
+    button(
+        hdc, fonts.small, ID_FAST, full(ry(13)),
+        &format!("Fast search (half palm checks): {}", if s.fast_search { "ON" } else { "OFF" }),
+        if s.fast_search { C_BTN_ON } else { C_BTN }, hover == Some(ID_FAST), hits,
+    );
 
-    let rows_bottom = ry(10);
+    let rows_bottom = ry(14);
     let div2 = rows_bottom + 6;
     fill_rect(hdc, px, div2, px + pw, div2 + 1, C_PANEL2);
 
-    // Every model gesture is listed here. Its button cycles the function it runs.
+    // Every gesture is listed here. Its button cycles the function it runs.
     draw_text(hdc, fonts.label, px + 1, div2 + 5, "GESTURES - click a button to change its function", C_ACCENT);
-    for i in 0..5 {
+    for i in 0..NUM_POSES {
         let y = lay.gest_y + i as i32 * GEST_ROW_H;
         let active = snap.hand_valid && snap.pose.map(|p| p as usize) == Some(i);
         let off = s.funcs[i] == Func::Off;
@@ -1278,7 +1313,7 @@ fn gesture_func_text(snap: &Snapshot) -> String {
 
 /// Names of the gestures that currently toggle pause/resume.
 fn toggle_gesture_names(snap: &Snapshot) -> Vec<&'static str> {
-    (0..5)
+    (0..NUM_POSES)
         .filter(|&i| snap.settings.funcs[i] == Func::Toggle)
         .map(|i| POSE_NAMES[i])
         .collect()
@@ -1515,7 +1550,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// A settings button or mode button was clicked.
 unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
-    if id >= ID_GEST_BASE && id < ID_GEST_BASE + 5 {
+    if id >= ID_GEST_BASE && id < ID_GEST_BASE + NUM_POSES {
         let snap = st.handle.snapshot();
         let mut s = snap.settings.clone();
         let i = id - ID_GEST_BASE;
@@ -1581,6 +1616,26 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
         }
         ID_SMART => {
             s.smart_scroll = !s.smart_scroll;
+            st.handle.update_settings(s);
+        }
+        ID_TAP => {
+            s.tap_click = !s.tap_click;
+            st.handle.update_settings(s);
+        }
+        ID_DWELL => {
+            s.dwell_click = !s.dwell_click;
+            st.handle.update_settings(s);
+        }
+        ID_DWELL_MINUS | ID_DWELL_PLUS => {
+            if id == ID_DWELL_MINUS {
+                s.dwell_ms = s.dwell_ms.saturating_sub(100).max(300);
+            } else {
+                s.dwell_ms = (s.dwell_ms + 100).min(3000);
+            }
+            st.handle.update_settings(s);
+        }
+        ID_FAST => {
+            s.fast_search = !s.fast_search;
             st.handle.update_settings(s);
         }
         ID_CAL => {

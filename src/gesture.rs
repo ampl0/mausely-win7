@@ -5,11 +5,53 @@ use std::collections::VecDeque;
 use crate::geometry::{Landmarks, Vec2, Vec3};
 use crate::mouse::{MouseAction, MouseActionType, MouseActions};
 
+/// Gestures of the upstream AI model (first 5 classes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pose { Move = 0, PinchIndex = 1, PinchMiddle = 2, Scroll = 3, Fist = 4 }
-pub const NUM_POSES: usize = 5;
+pub enum Pose {
+    Move = 0,
+    PinchIndex = 1,
+    PinchMiddle = 2,
+    Scroll = 3,
+    Fist = 4,
+    // Extra gestures from hand geometry (see geometric.rs).
+    ThumbUp = 5,
+    ThumbDown = 6,
+    Rock = 7,
+    CallMe = 8,
+    Three = 9,
+    Four = 10,
+}
+/// Classes of the gesture MLP.
+pub const MODEL_POSES: usize = 5;
+pub type ModelProbs = [f32; MODEL_POSES];
+/// All gestures the user can assign to a function (5 model + 6 geometric).
+pub const NUM_POSES: usize = 11;
 pub type PoseProbs = [f32; NUM_POSES];
 pub const NO_HAND: u8 = 255;
+/// Display names in the same order as `Pose` / the probability arrays.
+pub const POSE_NAMES: [&str; NUM_POSES] = [
+    "OPEN HAND", "PINCH INDEX", "PINCH MIDDLE", "SCROLL", "FIST",
+    "THUMBS UP", "THUMBS DOWN", "ROCK", "CALL ME", "THREE", "FOUR",
+];
+
+impl Pose {
+    pub fn from_index(i: usize) -> Option<Pose> {
+        match i {
+            0 => Some(Pose::Move),
+            1 => Some(Pose::PinchIndex),
+            2 => Some(Pose::PinchMiddle),
+            3 => Some(Pose::Scroll),
+            4 => Some(Pose::Fist),
+            5 => Some(Pose::ThumbUp),
+            6 => Some(Pose::ThumbDown),
+            7 => Some(Pose::Rock),
+            8 => Some(Pose::CallMe),
+            9 => Some(Pose::Three),
+            10 => Some(Pose::Four),
+            _ => None,
+        }
+    }
+}
 
 /// Function that a model gesture is assigned to. The user can change the
 /// assignment of every pose (OPEN HAND, PINCH INDEX, ...) in the GUI.
@@ -25,13 +67,20 @@ pub const FUNC_NAMES: [&str; NUM_FUNCS] = [
     "Off (ignored)",
 ];
 pub const FUNC_KEYS: [&str; NUM_FUNCS] = ["move", "left", "right", "scroll", "toggle", "off"];
-/// Default assignment: each model gesture does its natural job.
+/// Default assignment: each model gesture does its natural job; the extra
+/// geometric gestures start OFF until the user gives them a function.
 pub const DEFAULT_FUNCS: [Func; NUM_POSES] = [
     Func::Move,
     Func::LeftClick,
     Func::RightClick,
     Func::Scroll,
     Func::Toggle,
+    Func::Off,
+    Func::Off,
+    Func::Off,
+    Func::Off,
+    Func::Off,
+    Func::Off,
 ];
 
 impl Func {
@@ -80,7 +129,7 @@ fn dist3(a: Vec3, b: Vec3) -> f32 {
 /// the thumb stays away from the middle fingertip. The AI model sometimes
 /// mixes the two, so the distance fixes the winner of these two classes.
 /// Returns true when the top class is one of the two and was adjusted.
-pub fn refine_scroll_pinch(probs: &mut PoseProbs, world: &Landmarks) -> bool {
+pub fn refine_scroll_pinch(probs: &mut ModelProbs, world: &Landmarks) -> bool {
     let best = argmax(probs);
     let (pi, ps) = (Pose::PinchMiddle as usize, Pose::Scroll as usize);
     if best != pi && best != ps {
@@ -100,9 +149,9 @@ pub fn refine_scroll_pinch(probs: &mut PoseProbs, world: &Landmarks) -> bool {
     true
 }
 
-fn argmax(p: &PoseProbs) -> usize {
+fn argmax(p: &[f32]) -> usize {
     let mut best = 0;
-    for i in 1..NUM_POSES { if p[i] > p[best] { best = i; } }
+    for i in 1..p.len() { if p[i] > p[best] { best = i; } }
     best
 }
 
@@ -121,7 +170,14 @@ pub struct GestureConfig {
     pub fist_hold_us: i64,
     pub fist_rearm_us: i64,
     pub offset_decay: f32,
-    /// Function assigned to each model gesture.
+    /// Click by resting the pointer still for `dwell_us` (0 = off).
+    pub dwell_click: bool,
+    pub dwell_us: i64,
+    /// How far the pointer may drift and still count as "still".
+    pub dwell_radius_px: f32,
+    /// After a dwell click, move farther than this to arm the next click.
+    pub dwell_rearm_px: f32,
+    /// Function assigned to each gesture.
     pub funcs: [Func; NUM_POSES],
 }
 impl Default for GestureConfig {
@@ -131,6 +187,7 @@ impl Default for GestureConfig {
             click_rewind_us: 100_000, drag_threshold_px: 18.0, double_click_us: 500_000,
             double_click_snap_px: 20.0, scroll_gain: 1.5, scroll_deadzone_px: 1.5,
             fist_hold_us: 800_000, fist_rearm_us: 300_000, offset_decay: 0.85,
+            dwell_click: true, dwell_us: 900_000, dwell_radius_px: 10.0, dwell_rearm_px: 28.0,
             funcs: DEFAULT_FUNCS,
         }
     }
@@ -155,6 +212,8 @@ pub struct EngineOutput {
     pub actions: MouseActions,
     pub toggled: bool,
     pub fist_progress: f32,
+    /// 0..1 countdown of the dwell click (click when it reaches 1).
+    pub dwell_progress: f32,
 }
 
 pub struct GestureEngine {
@@ -183,6 +242,10 @@ pub struct GestureEngine {
     fist_start_us: i64,
     fist_end_us: i64,
     fist_armed: bool,
+    dwell_anchor: Vec2,
+    dwell_start_us: i64,
+    dwell_started: bool,
+    dwell_armed: bool,
     counters: GestureCounters,
 }
 
@@ -200,13 +263,21 @@ impl GestureEngine {
             cursor_out: Vec2::default(), history: VecDeque::new(), last_click_us: -1_000_000_000,
             last_click_pos: Vec2::default(), scroll_last: Vec2::default(),
             scroll_acc_x: 0.0, scroll_acc_y: 0.0, fist_start_us: 0, fist_end_us: 0,
-            fist_armed: true, counters: GestureCounters::default(),
+            fist_armed: true, dwell_anchor: Vec2::default(), dwell_start_us: 0, dwell_started: false,
+            dwell_armed: true, counters: GestureCounters::default(),
         }
+    }
+    fn reset_dwell(&mut self) {
+        self.dwell_start_us = 0;
+        self.dwell_started = false;
+        self.dwell_armed = true;
+        self.dwell_anchor = Vec2::default();
     }
     pub fn set_config(&mut self, c: GestureConfig) { self.cfg = c; }
     pub fn config(&self) -> GestureConfig { self.cfg }
     pub fn set_enabled(&mut self, on: bool, out: &mut MouseActions) {
         if !on { self.release_buttons(out); }
+        if on != self.enabled { self.reset_dwell(); }
         self.enabled = on;
     }
     pub fn enabled(&self) -> bool { self.enabled }
@@ -254,6 +325,7 @@ impl GestureEngine {
             self.offset = self.cursor_out - inp.cursor;
         }
         self.frozen = false;
+        self.reset_dwell();
     }
     fn enter_func(&mut self, to: Func, inp: &EngineInput, out: &mut MouseActions) {
         if to.is_click() {
@@ -302,6 +374,7 @@ impl GestureEngine {
             self.frozen = false;
             self.offset = Vec2::default();
             self.history.clear();
+            self.reset_dwell();
             return res;
         }
 
@@ -311,9 +384,7 @@ impl GestureEngine {
                 self.ema[i] = self.cfg.ema_alpha * inp.probs[i] + (1.0 - self.cfg.ema_alpha) * self.ema[i];
             }
         }
-        let best = match argmax(&self.ema) {
-            0 => Pose::Move, 1 => Pose::PinchIndex, 2 => Pose::PinchMiddle, 3 => Pose::Scroll, _ => Pose::Fist,
-        };
+        let best = Pose::from_index(argmax(&self.ema)).unwrap_or(Pose::Move);
 
         if self.pose.is_none() {
             self.pose = Some(Pose::Move);
@@ -359,6 +430,37 @@ impl GestureEngine {
                 if self.offset.len() < 0.5 { self.offset = Vec2::default(); }
                 if self.enabled { self.emit_move(inp.cursor + self.offset, out); }
                 else { self.cursor_out = inp.cursor + self.offset; }
+                // Dwell click: rest the pointer on a target and wait.
+                if self.cfg.dwell_click && self.enabled && self.cfg.dwell_us > 0 {
+                    if !self.dwell_armed {
+                        // Wait until the hand moves away, so resting clicks once.
+                        if (inp.cursor - self.dwell_anchor).len() > self.cfg.dwell_rearm_px {
+                            self.dwell_armed = true;
+                            self.dwell_anchor = inp.cursor;
+                            self.dwell_start_us = inp.time_us;
+                            self.dwell_started = true;
+                        }
+                    } else if !self.dwell_started {
+                        self.dwell_anchor = inp.cursor;
+                        self.dwell_start_us = inp.time_us;
+                        self.dwell_started = true;
+                    } else if (inp.cursor - self.dwell_anchor).len() > self.cfg.dwell_radius_px {
+                        // Moved: restart the countdown at the new place.
+                        self.dwell_anchor = inp.cursor;
+                        self.dwell_start_us = inp.time_us;
+                    }
+                    if self.dwell_armed {
+                        let held = inp.time_us - self.dwell_start_us;
+                        res.dwell_progress = (held as f32 / self.cfg.dwell_us as f32).clamp(0.0, 1.0);
+                        if held >= self.cfg.dwell_us {
+                            out.push(MouseAction::simple(MouseActionType::LeftDown));
+                            out.push(MouseAction::simple(MouseActionType::LeftUp));
+                            self.counters.left_clicks += 1;
+                            self.dwell_armed = false;
+                            res.dwell_progress = 0.0;
+                        }
+                    }
+                }
             }
             Func::LeftClick | Func::RightClick => {
                 if self.frozen && (inp.cursor - self.freeze_anchor).len() > self.cfg.drag_threshold_px {

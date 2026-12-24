@@ -7,6 +7,12 @@ use crate::geometry::Vec2;
 use crate::gesture::{Func, GestureConfig, DEFAULT_FUNCS, NUM_POSES};
 use crate::mouse::ActiveRegion;
 
+/// Keys in `mausely.ini` for the function assigned to each gesture.
+pub const FUNC_INI_KEYS: [&str; NUM_POSES] = [
+    "func_open", "func_pinch_index", "func_pinch_middle", "func_scroll", "func_fist",
+    "func_thumb_up", "func_thumb_down", "func_rock", "func_call_me", "func_three", "func_four",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerMode {
     /// Index fingertip (landmark 8).
@@ -32,6 +38,14 @@ pub struct Settings {
     pub drag_level: u8,
     /// Use hand geometry to tell SCROLL (V sign) from PINCH MIDDLE.
     pub smart_scroll: bool,
+    /// Click by dipping the index finger (no pinch needed).
+    pub tap_click: bool,
+    /// Click by resting the pointer still for `dwell_ms`.
+    pub dwell_click: bool,
+    /// Dwell click time in milliseconds (300..3000).
+    pub dwell_ms: u16,
+    /// Fast search: run the palm detector on every 2nd frame when no hand is seen.
+    pub fast_search: bool,
     /// Working area of the picture in mirrored normalized coordinates.
     pub region: ActiveRegion,
     /// Function assigned to each of the 5 gesture classes of the model
@@ -54,6 +68,10 @@ impl Default for Settings {
             scroll_speed: 5,
             drag_level: 5,
             smart_scroll: true,
+            tap_click: true,
+            dwell_click: true,
+            dwell_ms: 900,
+            fast_search: true,
             region: ActiveRegion::default(),
             funcs: DEFAULT_FUNCS,
             test_mode: false,
@@ -71,6 +89,7 @@ impl Settings {
         self.fist_hold_ms = self.fist_hold_ms.clamp(200, 3000);
         self.scroll_speed = self.scroll_speed.clamp(1, 10);
         self.drag_level = self.drag_level.clamp(1, 10);
+        self.dwell_ms = self.dwell_ms.clamp(300, 3000);
         let r = &mut self.region;
         r.x0 = r.x0.clamp(0.0, 0.9);
         r.y0 = r.y0.clamp(0.0, 0.9);
@@ -124,6 +143,10 @@ impl Settings {
             drag_threshold_px: self.drag_threshold_px(),
             click_rewind_us: 80_000,
             scroll_gain: self.scroll_gain(),
+            dwell_click: self.dwell_click,
+            dwell_us: self.dwell_ms as i64 * 1000,
+            dwell_radius_px: 10.0,
+            dwell_rearm_px: 28.0,
             funcs: self.funcs,
             ..GestureConfig::default()
         }
@@ -159,15 +182,11 @@ impl Settings {
                         PointerMode::IndexTip
                     };
                 }
-                "func_open" | "func_pinch_index" | "func_pinch_middle" | "func_scroll" | "func_fist" => {
-                    if let Some(f) = Func::from_key(v) {
-                        let i = match k {
-                            "func_open" => 0,
-                            "func_pinch_index" => 1,
-                            "func_pinch_middle" => 2,
-                            "func_scroll" => 3,
-                            _ => 4,
-                        };
+                _ if FUNC_INI_KEYS.iter().any(|key| *key == k) => {
+                    if let (Some(i), Some(f)) = (
+                        FUNC_INI_KEYS.iter().position(|key| *key == k),
+                        Func::from_key(v),
+                    ) {
                         s.funcs[i] = f;
                     }
                 }
@@ -200,6 +219,20 @@ impl Settings {
                 "smart_scroll" => {
                     s.smart_scroll = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
                 }
+                "tap_click" => {
+                    s.tap_click = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                }
+                "dwell_click" => {
+                    s.dwell_click = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                }
+                "dwell_ms" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        s.dwell_ms = n.clamp(300, 3000) as u16;
+                    }
+                }
+                "fast_search" => {
+                    s.fast_search = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                }
                 "region_x0" => { if let Ok(x) = v.parse::<f32>() { s.region.x0 = x; } }
                 "region_y0" => { if let Ok(y) = v.parse::<f32>() { s.region.y0 = y; } }
                 "region_x1" => { if let Ok(x) = v.parse::<f32>() { s.region.x1 = x; } }
@@ -212,8 +245,8 @@ impl Settings {
     }
 
     pub fn to_ini(&self) -> String {
-        format!(
-            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nfist_hold_ms={}\nscroll_speed={}\ndrag_level={}\nsmart_scroll={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\nfunc_open={}\nfunc_pinch_index={}\nfunc_pinch_middle={}\nfunc_scroll={}\nfunc_fist={}\n",
+        let mut out = format!(
+            "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nfist_hold_ms={}\nscroll_speed={}\ndrag_level={}\nsmart_scroll={}\ntap_click={}\ndwell_click={}\ndwell_ms={}\nfast_search={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\n",
             match self.pointer {
                 PointerMode::IndexTip => "index",
                 PointerMode::Palm => "palm",
@@ -225,16 +258,19 @@ impl Settings {
             self.scroll_speed,
             self.drag_level,
             if self.smart_scroll { 1 } else { 0 },
+            if self.tap_click { 1 } else { 0 },
+            if self.dwell_click { 1 } else { 0 },
+            self.dwell_ms,
+            if self.fast_search { 1 } else { 0 },
             self.region.x0,
             self.region.y0,
             self.region.x1,
             self.region.y1,
-            self.funcs[0].key(),
-            self.funcs[1].key(),
-            self.funcs[2].key(),
-            self.funcs[3].key(),
-            self.funcs[4].key()
-        )
+        );
+        for i in 0..NUM_POSES {
+            out.push_str(&format!("{}={}\n", FUNC_INI_KEYS[i], self.funcs[i].key()));
+        }
+        out
     }
 
     pub fn load(path: &Path) -> Self {

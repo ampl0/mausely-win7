@@ -1,5 +1,13 @@
 use mausely_core::features::{compute_features, NUM_FEATURES};
 use mausely_core::geometry::{Landmarks, Vec2, Vec3};
+use mausely_core::gesture::{PoseProbs, NUM_POSES};
+
+/// Model probabilities (5 classes) in the full gesture array (extras = 0).
+fn p5(a: [f32; 5]) -> PoseProbs {
+    let mut p = [0.0f32; NUM_POSES];
+    p[..5].copy_from_slice(&a);
+    p
+}
 
 fn base_hand() -> Landmarks {
     let mut lm = [Vec3::default(); 21];
@@ -47,10 +55,10 @@ fn gesture_pinch_click_and_release() {
     let mut e = GestureEngine::new();
     let mut out = Vec::new();
     e.set_enabled(true, &mut out);
-    let mv = |t, x| EngineInput { time_us: t, hand_present: true, probs: [0.95, 0.02, 0.01, 0.01, 0.01], cursor: Vec2::new(x, 10.0) };
+    let mv = |t, x| EngineInput { time_us: t, hand_present: true, probs: p5([0.95, 0.02, 0.01, 0.01, 0.01]), cursor: Vec2::new(x, 10.0) };
     e.update(&mv(0, 50.0));
     e.update(&mv(33_000, 80.0));
-    let pinch = EngineInput { time_us: 66_000, hand_present: true, probs: [0.01, 0.97, 0.01, 0.005, 0.005], cursor: Vec2::new(300.0, 10.0) };
+    let pinch = EngineInput { time_us: 66_000, hand_present: true, probs: p5([0.01, 0.97, 0.01, 0.005, 0.005]), cursor: Vec2::new(300.0, 10.0) };
     e.update(&pinch);
     let o = e.update(&EngineInput { time_us: 70_000, ..pinch });
     assert_eq!(e.pose(), Some(Pose::PinchIndex));
@@ -65,8 +73,8 @@ fn fist_hold_toggles_control() {
     use mausely_core::gesture::{EngineInput, GestureEngine, Pose};
     let mut e = GestureEngine::new();
     let mut out: Vec<mausely_core::mouse::MouseAction> = Vec::new();
-    let fist = |t| EngineInput { time_us: t, hand_present: true, probs: [0.01, 0.01, 0.01, 0.01, 0.96], cursor: Vec2::new(200.0, 100.0) };
-    e.update(&EngineInput { time_us: 0, hand_present: true, probs: [0.95, 0.01, 0.01, 0.01, 0.02], cursor: Vec2::new(200.0, 100.0) });
+    let fist = |t| EngineInput { time_us: t, hand_present: true, probs: p5([0.01, 0.01, 0.01, 0.01, 0.96]), cursor: Vec2::new(200.0, 100.0) };
+    e.update(&EngineInput { time_us: 0, hand_present: true, probs: p5([0.95, 0.01, 0.01, 0.01, 0.02]), cursor: Vec2::new(200.0, 100.0) });
     e.update(&fist(30_000));
     e.update(&fist(35_000));
     assert_eq!(e.pose(), Some(Pose::Fist));
@@ -125,7 +133,8 @@ fn settings_gesture_functions_round_trip() {
     use mausely_core::gesture::Func;
     use mausely_core::settings::Settings;
     let mut s = Settings::default();
-    assert_eq!(s.funcs, [Func::Move, Func::LeftClick, Func::RightClick, Func::Scroll, Func::Toggle]);
+    assert_eq!(&s.funcs[..5], &[Func::Move, Func::LeftClick, Func::RightClick, Func::Scroll, Func::Toggle]);
+    assert!(s.funcs[5..].iter().all(|f| *f == Func::Off));
     s.funcs[4] = Func::Off;
     s.funcs[0] = Func::LeftClick;
     let back = Settings::from_ini(&s.to_ini());
@@ -146,7 +155,7 @@ fn remapped_gesture_runs_assigned_function() {
     use mausely_core::settings::Settings;
     let mut s = Settings::default();
     // FIST becomes the left click, OPEN HAND is ignored.
-    s.funcs = [Func::Off, Func::LeftClick, Func::RightClick, Func::Scroll, Func::LeftClick];
+    s.funcs = [Func::Off, Func::LeftClick, Func::RightClick, Func::Scroll, Func::LeftClick, Func::Off, Func::Off, Func::Off, Func::Off, Func::Off, Func::Off];
     let mut e = GestureEngine::new();
     e.set_config(GestureConfig { funcs: s.funcs, ..s.gesture_config(500_000) });
     let mut out = Vec::new();
@@ -156,7 +165,7 @@ fn remapped_gesture_runs_assigned_function() {
     };
     // Open hand (mapped to Off): moves nothing.
     for i in 0..4 {
-        let o = e.update(&hand(i * 40_000, [0.97, 0.01, 0.01, 0.005, 0.005], 100.0 + i as f32));
+        let o = e.update(&hand(i * 40_000, p5([0.97, 0.01, 0.01, 0.005, 0.005]), 100.0 + i as f32));
         assert!(!o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown));
         assert!(!o.actions.iter().any(|a| a.kind == MouseActionType::Move));
     }
@@ -165,7 +174,7 @@ fn remapped_gesture_runs_assigned_function() {
     // Fist now clicks instead of pausing.
     let mut clicked = false;
     for i in 0..4 {
-        let o = e.update(&hand(160_000 + i * 40_000, [0.01, 0.01, 0.01, 0.01, 0.96], 100.0));
+        let o = e.update(&hand(160_000 + i * 40_000, p5([0.01, 0.01, 0.01, 0.01, 0.96]), 100.0));
         clicked |= o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown);
     }
     assert!(clicked, "fist did not left-click");
@@ -204,12 +213,12 @@ fn scroll_emits_whole_wheel_notches() {
     let mut out = Vec::new();
     e.set_enabled(true, &mut out);
     let open = |t, y| EngineInput {
-        time_us: t, hand_present: true, probs: [0.97, 0.01, 0.01, 0.005, 0.005], cursor: Vec2::new(500.0, y),
+        time_us: t, hand_present: true, probs: p5([0.97, 0.01, 0.01, 0.005, 0.005]), cursor: Vec2::new(500.0, y),
     };
     e.update(&open(0, 400.0));
     e.update(&open(33_000, 400.0));
     let scroll = |t, y| EngineInput {
-        time_us: t, hand_present: true, probs: [0.01, 0.01, 0.01, 0.96, 0.01], cursor: Vec2::new(500.0, y),
+        time_us: t, hand_present: true, probs: p5([0.01, 0.01, 0.01, 0.96, 0.01]), cursor: Vec2::new(500.0, y),
     };
     let mut wheel = Vec::new();
     let mut y = 400.0f32;
@@ -257,4 +266,51 @@ fn smart_scroll_separates_v_sign_from_pinch_middle() {
     let before = p;
     assert!(!refine_scroll_pinch(&mut p, &world));
     assert_eq!(p, before);
+}
+
+#[test]
+fn dwell_click_fires_once_while_resting_and_rearms_after_moving() {
+    use mausely_core::gesture::{EngineInput, GestureConfig, GestureEngine};
+    use mausely_core::mouse::MouseActionType;
+    let mut e = GestureEngine::new();
+    e.set_config(GestureConfig { dwell_click: true, dwell_us: 500_000, ..Default::default() });
+    let mut out = Vec::new();
+    e.set_enabled(true, &mut out);
+    let mv = |t, x| EngineInput { time_us: t, hand_present: true, probs: p5([0.97, 0.01, 0.01, 0.005, 0.005]), cursor: Vec2::new(x, 100.0) };
+    e.update(&mv(0, 100.0));
+    e.update(&mv(200_000, 102.0)); // small drift inside the radius: still resting
+    let o = e.update(&mv(400_000, 103.0));
+    assert!(!o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown), "clicked too early");
+    assert!(o.dwell_progress > 0.7);
+    let o = e.update(&mv(520_000, 103.0));
+    assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown), "dwell click missing");
+    assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftUp));
+    // Resting in place must not click again.
+    let o = e.update(&mv(800_000, 103.0));
+    assert!(!o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown), "dwell clicked twice");
+    // Move away: the next rest arms a new click.
+    e.update(&mv(900_000, 200.0));
+    e.update(&mv(905_000, 200.0));
+    e.update(&mv(1_300_000, 200.0));
+    let o = e.update(&mv(1_420_000, 200.0));
+    assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown), "dwell did not rearm");
+}
+
+#[test]
+fn geometric_gesture_overrides_when_assigned() {
+    use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose};
+    use mausely_core::mouse::MouseActionType;
+    let mut e = GestureEngine::new();
+    let mut funcs = mausely_core::gesture::DEFAULT_FUNCS;
+    funcs[Pose::ThumbUp as usize] = Func::LeftClick;
+    e.set_config(mausely_core::gesture::GestureConfig { dwell_click: false, funcs, ..Default::default() });
+    let mut out = Vec::new();
+    e.set_enabled(true, &mut out);
+    // Live scales the model classes down when a geometric gesture wins.
+    let mut probs = p5([0.03, 0.01, 0.01, 0.01, 0.01]);
+    probs[Pose::ThumbUp as usize] = 0.95;
+    let o = e.update(&EngineInput { time_us: 0, hand_present: true, probs, cursor: Vec2::new(300.0, 200.0) });
+    assert_eq!(e.pose(), Some(Pose::ThumbUp));
+    assert_eq!(e.func(), Some(Func::LeftClick));
+    assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown));
 }

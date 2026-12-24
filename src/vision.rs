@@ -413,6 +413,10 @@ pub struct HandTracker {
     roi: RotatedRect,
     pub presence_threshold: f32,
     pub palm_score_threshold: f32,
+    /// Fast search: when no hand is tracked, run the (expensive) palm detector
+    /// only on every 2nd frame. Cuts the CPU load while searching in half.
+    pub fast_search: bool,
+    lost_frames: u32,
 }
 impl HandTracker {
     pub fn load(palm_path: &Path, landmark_path: &Path) -> Result<Self, String> {
@@ -421,9 +425,10 @@ impl HandTracker {
             landmarker: HandLandmarker::load(landmark_path)?,
             tracking: false, roi: RotatedRect::default(),
             presence_threshold: 0.5, palm_score_threshold: 0.5,
+            fast_search: true, lost_frames: 0,
         })
     }
-    pub fn reset(&mut self) { self.tracking = false; }
+    pub fn reset(&mut self) { self.tracking = false; self.lost_frames = 0; }
     fn detect_and_landmark(&mut self, frame: &Frame, times: &mut TrackerTimes) -> Option<HandResult> {
         let t0 = std::time::Instant::now();
         let palms = self.palm.detect(frame, self.palm_score_threshold, 0.3);
@@ -457,12 +462,19 @@ impl HandTracker {
             }
         }
         if !r.valid {
-            if let Some(found) = self.detect_and_landmark(frame, times) {
-                let mut found = found;
-                found.tracked = false;
-                r = found;
+            // Fast search: the palm detector is the slowest model (~40 ms), so
+            // search on every 2nd frame only while the hand is gone.
+            let skip = self.fast_search && self.lost_frames % 2 == 1;
+            self.lost_frames = self.lost_frames.wrapping_add(1);
+            if !skip {
+                if let Some(found) = self.detect_and_landmark(frame, times) {
+                    let mut found = found;
+                    found.tracked = false;
+                    r = found;
+                }
             }
         }
+        if r.valid { self.lost_frames = 0; }
         self.tracking = r.valid;
         if let Some(lm) = &r.lm {
             self.roi = landmarks_to_roi(&lm.image);

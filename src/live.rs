@@ -10,16 +10,18 @@ use std::thread::JoinHandle;
 use mausely_core::camera::Camera;
 use mausely_core::classifier::GestureClassifier;
 use mausely_core::features::compute_features;
+use mausely_core::geometric;
 use mausely_core::geometry::{Landmarks, Vec2};
-use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose};
+use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose, MODEL_POSES, NUM_POSES};
 use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
 use mausely_core::settings::{self, PointerMode, Settings};
 use mausely_core::smoother::OneEuroFilter;
+use mausely_core::tap::TapClicker;
 use mausely_core::vision::{Frame, HandTracker, TrackerTimes};
 use mausely_core::win7;
 
-/// Display names for the 5 gesture classes (same order as the classifier).
-pub const POSE_NAMES: [&str; 5] = ["OPEN HAND", "PINCH INDEX", "PINCH MIDDLE", "SCROLL", "FIST"];
+/// Display names for every gesture (5 model classes + 6 geometric ones).
+pub use mausely_core::gesture::POSE_NAMES;
 
 /// A copy of the live state, taken by the GUI once per paint.
 #[derive(Clone)]
@@ -46,6 +48,8 @@ pub struct Snapshot {
     /// Pointer position in screen pixels (real cursor, or the fake one in test mode).
     pub cursor: Vec2,
     pub fist_progress: f32,
+    /// Dwell click countdown 0..1.
+    pub dwell_progress: f32,
     pub frames: u64,
     /// Settings active for this frame.
     pub settings: Settings,
@@ -92,6 +96,7 @@ impl Default for Snapshot {
             lm_ms: 0.0,
             cursor: Vec2::default(),
             fist_progress: 0.0,
+            dwell_progress: 0.0,
             frames: 0,
             settings: Settings::default(),
             test_mode: false,
@@ -271,6 +276,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         println!("mausely (Win7/Rust) — camera #{} {}x{}", camera_index, camera.width(), camera.height());
         println!("Open hand = move, pinch thumb+index = left click/drag, thumb+middle = right click,");
         println!("V sign = scroll, hold a fist = pause/resume (hold time is in the GUI settings).");
+        println!("No pinch needed: dip the index finger (tap click) or hold still (dwell click).");
         println!("Ctrl+Alt+M toggles, ESC quits. Starts PAUSED: hold a fist, or click the status box.");
     }
     set_stage(shared, "Running");
@@ -279,8 +285,10 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     let mut cur = Settings::load(&path);
     cur.test_mode = false;
     cur.sanitize();
+    tracker.fast_search = cur.fast_search;
     let dbl_us = win7::double_click_us();
 
+    let mut tap_clicker = TapClicker::new();
     let mut engine = GestureEngine::new();
     engine.set_config(cur.gesture_config(dbl_us));
     let mut smooth = OneEuroFilter::new(1.0, 0.08, 1.0);
@@ -314,6 +322,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             ns.sanitize();
             let _ = ns.save(&path);
             cur = ns;
+            tracker.fast_search = cur.fast_search;
             engine.set_config(cur.gesture_config(dbl_us));
             let (c, b) = cur.smooth_params();
             smooth.set_params(c, b);
@@ -363,6 +372,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             if paused_video {
                 let mut rel: Vec<MouseAction> = Vec::new();
                 engine.set_enabled(false, &mut rel);
+                tap_clicker.cancel(&mut rel);
                 if !test_mode {
                     win7::inject(&rel);
                     win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
@@ -371,7 +381,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 let _ = engine.update(&EngineInput {
                     time_us: last_t,
                     hand_present: false,
-                    probs: [0.0; 5],
+                    probs: [0.0; NUM_POSES],
                     cursor,
                 });
                 shared.capture_cal.store(false, Ordering::SeqCst);
@@ -445,21 +455,38 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         let fw = frame.width.max(1) as f32;
         let fh = frame.height.max(1) as f32;
         let hand = tracker.process(&frame, &mut times);
-        let mut probs = [1.0f32, 0.0, 0.0, 0.0, 0.0];
+        let mut model_probs = [1.0f32, 0.0, 0.0, 0.0, 0.0];
+        let mut engine_probs = [0.0f32; NUM_POSES];
         let mut hand_valid = false;
         let mut landmarks: Option<Landmarks> = None;
         let mut index_tip: Option<Vec2> = None;
+        let mut index_ratio: Option<f32> = None;
         let mut raw_target: Option<Vec2> = None;
 
         if let Some(lm) = &hand.lm {
             if hand.valid {
                 hand_valid = true;
                 landmarks = Some(lm.image);
-                probs = classifier.classify(&compute_features(&lm.world));
+                model_probs = classifier.classify(&compute_features(&lm.world));
                 if cur.smart_scroll {
                     // Hand geometry keeps the V sign (scroll) apart from pinch middle.
-                    mausely_core::gesture::refine_scroll_pinch(&mut probs, &lm.world);
+                    mausely_core::gesture::refine_scroll_pinch(&mut model_probs, &lm.world);
                 }
+                engine_probs[..MODEL_POSES].copy_from_slice(&model_probs);
+                // Extra gestures from hand geometry (thumbs up, rock, ...). They
+                // only take over when the user gave that gesture a function;
+                // otherwise the hand shape stays with the 5 model gestures.
+                let geo = geometric::classify(&lm.world);
+                if let Some((gi, gconf)) = geometric::top(&geo) {
+                    let idx = MODEL_POSES + gi;
+                    if cur.funcs[idx] != Func::Off && gconf >= 0.5 {
+                        for p in engine_probs[..MODEL_POSES].iter_mut() {
+                            *p = (*p * 0.05).min(0.05);
+                        }
+                        engine_probs[idx] = gconf;
+                    }
+                }
+                index_ratio = geometric::index_ratio(&lm.world);
                 let tip = lm.image[8];
                 let tx = (tip.x / fw).clamp(0.0, 1.0);
                 let ty = (tip.y / fh).clamp(0.0, 1.0);
@@ -546,12 +573,25 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         let eo = engine.update(&EngineInput {
             time_us: now_us,
             hand_present: hand_valid && !calibrating,
-            probs,
+            probs: engine_probs,
             cursor,
         });
+        // Tap click: dip the index finger to click (hold the dip to drag).
+        // A click from the gesture engine (pinch, dwell, ...) cancels the tap.
+        let engine_clicked = eo.actions.iter().any(|a| {
+            matches!(a.kind, MouseActionType::LeftDown | MouseActionType::LeftUp)
+        });
+        let tap_allow = cur.tap_click
+            && engine.enabled()
+            && !calibrating
+            && hand_valid
+            && (matches!(engine.func(), Some(Func::Move)) || tap_clicker.curled());
+        let tap_out = tap_clicker.update(now_us, index_ratio, tap_allow, engine_clicked);
+        let mut actions = eo.actions.clone();
+        actions.extend(tap_out.actions.iter().cloned());
         if test_mode {
             // Only describe the actions; the real mouse is not touched.
-            for a in &eo.actions {
+            for a in &actions {
                 match a.kind {
                     MouseActionType::Move => {}
                     MouseActionType::LeftDown => {
@@ -576,8 +616,8 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                     }
                 }
             }
-        } else if !eo.actions.is_empty() {
-            win7::inject(&eo.actions);
+        } else if !actions.is_empty() {
+            win7::inject(&actions);
         }
 
         // Global Ctrl+Alt+M toggle.
@@ -607,7 +647,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.frame = Some(frame.clone());
             s.landmarks = landmarks;
             s.hand_valid = hand_valid;
-            s.probs = probs;
+            s.probs = model_probs;
             s.pose = engine.pose();
             s.func = engine.func();
             s.control_on = engine.enabled();
@@ -617,6 +657,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.lm_ms = times.landmark_ms;
             s.cursor = cursor;
             s.fist_progress = eo.fist_progress;
+            s.dwell_progress = eo.dwell_progress;
             s.frames = frames;
             s.settings = cur.clone();
             s.settings.test_mode = test_mode;
@@ -638,11 +679,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
 
         if console && last_status.elapsed().as_secs_f64() >= 2.0 {
             let pose = match engine.pose() {
-                Some(Pose::Move) => "MOVE",
-                Some(Pose::PinchIndex) => "PINCH_INDEX",
-                Some(Pose::PinchMiddle) => "PINCH_MIDDLE",
-                Some(Pose::Scroll) => "SCROLL",
-                Some(Pose::Fist) => "FIST",
+                Some(p) => POSE_NAMES[p as usize],
                 None => "no hand",
             };
             println!(
@@ -664,6 +701,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     // Never leave a button pressed.
     let mut release: Vec<MouseAction> = Vec::new();
     engine.set_enabled(false, &mut release);
+    tap_clicker.cancel(&mut release);
     if !test_mode {
         win7::inject(&release);
         win7::inject(&[MouseAction::simple(MouseActionType::LeftUp)]);
