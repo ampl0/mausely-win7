@@ -45,11 +45,15 @@ small EXE without DLL, Windows 7. So:
 | **MobileHand** (non-MediaPipe) | 15 MB weights; 5.55 MB ONNX net | 20-30 ms (torch incl. MANO); **2.6-5.5 ms ONNX net**; **31-37 ms in tract**; MANO in Rust 0.38 ms | 3D + 778 verts | PA-MPJPE vs WiLoR 5.2 / 7.9 / 14.4 mm (mean 9.18 mm) |
 | our tiny 2D->3D lifter | 121 KB | 0.016 ms | 3D (flat in practice) | no real depth on photos (0.01-0.03 vs 0.57-0.72 palm) |
 
-Note: feeding MobileHand's 3D joints into the old gesture MLP gives wrong
-labels (fist -> THREE, pointing -> SCROLL, victory -> OPEN HAND). The gesture
-MLP was trained on MediaPipe world landmarks. Before using MobileHand in the
-mouse, re-train that tiny MLP (or the thresholds) on MobileHand joints — it is
-the same 81 features, only the data source changes.
+Note (fixed in round 4): feeding MobileHand's 3D joints into the old gesture
+MLP gave wrong labels (fist -> THREE, pointing -> SCROLL, victory -> OPEN
+HAND), because the MLP was trained on MediaPipe world landmarks. The lab no
+longer uses that MLP. `src/lab/gesture3d.rs` is a small 3D rule on the
+MobileHand joints (palm frame, finger bend, pinch distance, finger count).
+With it the 3 test photos give FIST / OPEN HAND / SCROLL, same as the main
+app. The rule is not trained on a gesture dataset; live gestures may need
+tuning. Before using MobileHand in the mouse, a proper retrain of the 81
+feature MLP on MobileHand joints is still the better long-term fix.
 
 ## Video sources from the file (for later multi-frame tests)
 
