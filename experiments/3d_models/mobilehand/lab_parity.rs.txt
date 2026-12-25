@@ -7,8 +7,9 @@
 mod mano;
 #[path = "../src/lab/mobilehand.rs"]
 mod mobilehand;
+#[path = "../src/lab/gesture3d.rs"]
+mod gesture3d;
 
-use mausely_core::geometry::{Landmarks, Vec3};
 use mausely_core::gesture::POSE_NAMES;
 
 fn main() {
@@ -21,7 +22,6 @@ fn main() {
         .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1); });
     println!("loaded mano + mobilehand in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
     let text = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
-    let classifier = mausely_core::classifier::GestureClassifier::load(std::path::Path::new("x")).unwrap();
     let mut worst_joint = 0.0f32;
     let mut worst_param = 0.0f32;
     for line in text.lines() {
@@ -56,27 +56,13 @@ fn main() {
         let mean = sum / 63.0;
         worst_joint = worst_joint.max(jerr);
         worst_param = worst_param.max(pdiff);
-        // Same gesture MLP + geometry as the main app, fed with MobileHand 3D joints.
-        let mut lm: Landmarks = [Vec3::default(); 21];
+        // Same 3D gesture rule as the lab GUI (src/lab/gesture3d.rs).
+        let mut joints3d = [[0.0f32; 3]; 21];
         for i in 0..21 {
-            lm[i] = Vec3::new(shifted[i][0], shifted[i][1], shifted[i][2] / 1000.0);
+            joints3d[i] = [shifted[i][0], shifted[i][1], shifted[i][2]];
         }
-        let world: Landmarks = lm;
-        let _ = world;
-        let mut lm2: Landmarks = [Vec3::default(); 21];
-        for i in 0..21 { lm2[i] = Vec3::new(shifted[i][0] / 1000.0, shifted[i][1] / 1000.0, shifted[i][2] / 1000.0); }
-        // convert to metres for the feature/model code (it normalises by palm length)
-        let p5 = classifier.classify(&mausely_core::features::compute_features(&lm2));
-        let geo = mausely_core::geometric::classify(&lm2);
-        let mut probs = [0.0f32; 11];
-        probs[..5].copy_from_slice(&p5);
-        if let Some((gi, gconf)) = mausely_core::geometric::top(&geo) {
-            if gconf >= 0.5 {
-                for p in probs[..5].iter_mut() { *p = (*p * 0.05).min(0.05); }
-                probs[5 + gi] = gconf;
-            }
-        }
-        let best = (0..11).max_by(|&a, &b| probs[a].partial_cmp(&probs[b]).unwrap()).unwrap();
+        let (probs, best) = gesture3d::classify(&joints3d);
+        let best = best.unwrap_or(0);
         let kp = mano::keypoints_2d(&joints, &params);
         println!(
             "{name}: params max diff {pdiff:.6}, joints max diff {jerr:.3} mm (mean {mean:.3} mm), \
@@ -84,7 +70,7 @@ fn main() {
              (index tip 2D {:.1},{:.1})",
             mano::palm_mm(&joints), POSE_NAMES[best], probs[best] * 100.0, kp[8][0], kp[8][1]
         );
-        let _ = lm;
+        let _ = probs;
     }
     println!("worst: params {worst_param:.6}, joints {worst_joint:.3} mm");
 }

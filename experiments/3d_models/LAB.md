@@ -10,7 +10,8 @@ camera / --image photo.jpg
   -> MobileHand ONNX (5.55 MB) with tract .................. 31-37 ms here
   -> 39 MANO params
   -> MANO joints in pure Rust (src/lab/mano.rs) ........... 0.38 ms
-  -> 21 3D joints (mm) -> skeleton, gesture list, fps in the window
+  -> 21 3D joints (mm) -> small 3D gesture rule (src/lab/gesture3d.rs)
+  -> skeleton, gesture list, fps in the window
 ```
 
 ## Files (on this branch)
@@ -20,6 +21,7 @@ camera / --image photo.jpg
 | `src/bin/mausely_lab.rs` | the GUI (Win32 + GDI only, ~500 lines): picture + 21-point skeleton + 11 gesture bars + fps/ms |
 | `src/lab/mobilehand.rs` | MobileHand ONNX runner (tract, pure Rust) |
 | `src/lab/mano.rs` | MANO linear blend skinning in Rust: 39 params -> 21 joints (mm); reads `mano_right.bin` |
+| `src/lab/gesture3d.rs` | 3D gesture rule for MobileHand joints: palm frame, finger bend, pinch distance -> 11 names |
 | `examples/lab_parity.rs` | host test: Rust pipeline vs PyTorch results (no Windows needed) |
 | `experiments/3d_models/mobilehand/export_lab_data.py` | makes `mano_right.bin`, `mobilehand_net.onnx` copy, 3 crops, `expected.txt` |
 | `experiments/3d_models/mobilehand/mausely_lab.rs.txt` etc. | copies of the lab Rust sources for reference |
@@ -83,8 +85,16 @@ close button quits.
   non-MediaPipe detector is still open (the RTMDet-nano hand ONNX fails in
   tract: `TopK` in its baked NMS). The 3D model itself is MobileHand.
 - Left hands: MobileHand is trained on right hands; mirror the crop later.
-- Gesture labels: the main gesture MLP was trained on MediaPipe world
-  landmarks, so on MobileHand's 3D joints it gives wrong labels (fist ->
-  THREE, pointing -> SCROLL, victory -> OPEN HAND). Needs a small retrain
-  on MobileHand joints (same 81 features).
+- Gesture labels (round 4): the main gesture MLP was trained on MediaPipe
+  world landmarks and gave wrong labels on MobileHand's 3D joints. It is no
+  longer used in the lab. `src/lab/gesture3d.rs` is a small 3D rule instead:
+  it builds the palm frame (y = wrist -> middle knuckle, x = across the
+  knuckles, z = out of the palm), calls a finger extended when PIP and DIP
+  bend less than about 50 degrees out of the palm plane, checks tip-to-tip
+  distances for pinches, and uses the finger count for the rest.
+  With it the 3 test photos give FIST / OPEN HAND / SCROLL, the same names
+  as the main app. `examples/lab_parity.rs` prints the same names.
+  The thresholds were picked from the 3 photos and the MobileHand hand model;
+  the rule is NOT trained on a gesture dataset, so live gestures may need
+  tuning (e.g. pinch distance, bend limits).
 - Only photos tested, no webcam, no multi-frame video test yet.

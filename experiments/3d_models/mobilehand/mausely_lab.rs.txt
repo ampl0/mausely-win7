@@ -37,6 +37,9 @@ mod mano;
 #[cfg(windows)]
 #[path = "../lab/mobilehand.rs"]
 mod mobilehand;
+#[cfg(windows)]
+#[path = "../lab/gesture3d.rs"]
+mod gesture3d;
 
 #[cfg(windows)]
 mod lab {
@@ -45,10 +48,10 @@ mod lab {
     use std::time::Instant;
 
     use mausely_core::camera::Camera;
-    use mausely_core::geometry::{Landmarks, Vec3};
     use mausely_core::gesture::{NUM_POSES, POSE_NAMES};
     use mausely_core::vision::{load_jpeg, Frame, PalmDetector};
 
+    use crate::gesture3d;
     use crate::mano::{self, Mano};
     use crate::mobilehand::MobileHand;
 
@@ -317,26 +320,12 @@ mod lab {
                     y0 + kp224[i][1] / S as f32 * side,
                 ];
             }
-            // 6. Gestures: same MLP + geometry as the main app, fed with the 3D joints.
-            let shifted = mano::shift_to_knuckle(&joints);
-            let mut lm2: Landmarks = [Vec3::default(); 21];
-            for i in 0..21 {
-                lm2[i] = Vec3::new(shifted[i][0] / 1000.0, shifted[i][1] / 1000.0, shifted[i][2] / 1000.0);
-            }
-            let cls = mausely_core::classifier::GestureClassifier::load(std::path::Path::new("")).unwrap();
-            let p5 = cls.classify(&mausely_core::features::compute_features(&lm2));
-            let geo = mausely_core::geometric::classify(&lm2);
-            let mut probs = [0.0f32; NUM_POSES];
-            probs[..5].copy_from_slice(&p5);
-            if let Some((gi, gconf)) = mausely_core::geometric::top(&geo) {
-                if gconf >= 0.5 {
-                    for p in probs[..5].iter_mut() { *p = (*p * 0.05).min(0.05); }
-                    probs[5 + gi] = gconf;
-                }
-            }
-            let best = (0..NUM_POSES).max_by(|&a, &b| probs[a].partial_cmp(&probs[b]).unwrap()).unwrap();
+            // 6. Gestures: own small 3D rule for MobileHand joints (the main
+            // app's gesture MLP was trained on MediaPipe landmarks and gives
+            // wrong names on these joints).
+            let (probs, best) = gesture3d::classify(&joints);
             self.probs = probs;
-            self.pose_index = Some(best);
+            self.pose_index = best;
             self.hand = true;
             Ok(())
         }
@@ -467,7 +456,7 @@ mod lab {
             line(&format!("error: {e}"), C_RED, fonts.tiny, &mut y);
         }
         y += 8;
-        line("GESTURES (from the 3D joints):", C_ACCENT, fonts.bold, &mut y);
+        line("GESTURES (3D rule on MobileHand joints):", C_ACCENT, fonts.bold, &mut y);
         for i in 0..NUM_POSES {
             let p = if st.hand { st.probs[i].clamp(0.0, 1.0) } else { 0.0 };
             let active = st.hand && st.pose_index == Some(i);
