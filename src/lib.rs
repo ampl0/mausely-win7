@@ -6,6 +6,7 @@
 
 pub mod classifier;
 pub mod custom;
+pub mod diag;
 pub mod features;
 pub mod geometric;
 pub mod geometry;

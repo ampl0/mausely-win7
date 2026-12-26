@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+use mausely_core::diag;
 use mausely_core::geometry::Vec2;
 use mausely_core::gesture::{Func, FUNC_NAMES, NUM_POSES};
 use mausely_core::settings::{HandSide, PointerMode};
@@ -218,6 +219,7 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn GetConsoleWindow() -> HWND;
     fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    fn GetLastError() -> u32;
 }
 
 // ------------------------------------------------------------------ constants
@@ -576,8 +578,10 @@ struct GuiState {
 
 static STATE: AtomicPtr<GuiState> = AtomicPtr::new(std::ptr::null_mut());
 
+/// UTF-16 with the trailing 0 that Win32 expects for class names, titles and
+/// font faces. (Without it, Win32 reads past the end of the buffer.)
 fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 unsafe fn make_font(px: i32, weight: i32) -> HFONT {
@@ -710,8 +714,15 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
     if w <= 0 || h <= 0 {
         return;
     }
+    let paint_no = diag::paint_tick();
     let snap = st.handle.snapshot();
     let lay = compute_layout(w, h, snap.custom_names.len() as i32);
+    if let Some(n) = paint_no {
+        diag::log(&format!(
+            "gui: paint #{n} {w}x{h} scroll={} page_h={} stage='{}' error={:?} custom={} hand={}",
+            st.scroll_y, lay.page_h, snap.stage, snap.error, snap.custom_names.len(), snap.hand_valid
+        ));
+    }
     let mem = CreateCompatibleDC(target);
     let bmp = CreateCompatibleBitmap(target, w, h);
     let old_bmp = SelectObject(mem, bmp);
@@ -746,6 +757,9 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
     let mut cr2 = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     GetClientRect(hwnd, &mut cr2);
     sync_scrollbar(hwnd, st, cr2.bottom - cr2.top);
+    if let Some(n) = paint_no {
+        diag::log(&format!("gui: paint #{n} done ({} hit areas, page_h={})", st.hits.len(), st.page_h));
+    }
 }
 
 /// Paint the small always-on-top fake-mouse circle.
@@ -1594,6 +1608,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_SIZE => {
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
+                let (cw, ch) = client_size(hwnd);
+                diag::log(&format!("gui: WM_SIZE {cw}x{ch}"));
                 on_layout_changed(hwnd, st);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -1720,6 +1736,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DESTROY => {
+            diag::log("gui: WM_DESTROY");
             if !st_ptr.is_null() {
                 let st = &mut *st_ptr;
                 if !st.overlay.is_null() {
@@ -1743,6 +1760,7 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
             return;
         }
         ID_CUSTOM_ADD => {
+            diag::log(&format!("gui: Add sample '{}'", st.name_input));
             if st.name_input.trim().is_empty() {
                 st.name_focus = true;
             } else {
@@ -1751,14 +1769,17 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
             return;
         }
         ID_CUSTOM_TRAIN => {
+            diag::log("gui: Train & save custom gestures");
             st.handle.custom_train();
             return;
         }
         ID_CUSTOM_UNDO => {
+            diag::log("gui: Undo custom sample");
             st.handle.custom_undo();
             return;
         }
         ID_CUSTOM_CLEAR => {
+            diag::log("gui: Clear custom samples");
             st.handle.custom_clear();
             return;
         }
@@ -1893,6 +1914,7 @@ unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
 
 /// Open the GUI window and run the message loop until the user closes it.
 pub fn run(models: &Path, camera_index: usize) {
+    diag::log(&format!("gui: run start (camera #{camera_index}, models {})", models.display()));
     unsafe {
         hide_own_console();
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -1912,7 +1934,8 @@ pub fn run(models: &Path, camera_index: usize) {
             lpsz_class_name: class_name.as_ptr(),
             h_icon_sm: std::ptr::null_mut(),
         };
-        RegisterClassExW(&wc);
+        let atom = RegisterClassExW(&wc);
+        diag::log(&format!("gui: RegisterClassExW main -> {atom} (last error {})", GetLastError()));
 
         // Window class of the fake-mouse circle (layered, click-through, topmost).
         let dot_class = to_wide("MauselyDot");
@@ -1930,7 +1953,8 @@ pub fn run(models: &Path, camera_index: usize) {
             lpsz_class_name: dot_class.as_ptr(),
             h_icon_sm: std::ptr::null_mut(),
         };
-        RegisterClassExW(&oclass);
+        let atom2 = RegisterClassExW(&oclass);
+        diag::log(&format!("gui: RegisterClassExW overlay -> {atom2} (last error {})", GetLastError()));
 
         // Resizable, with a vertical scroll bar: the page can be taller than
         // the screen (more settings can be added without hiding anything).
@@ -1963,6 +1987,8 @@ pub fn run(models: &Path, camera_index: usize) {
 
         let handle = live::spawn(models.to_path_buf(), camera_index, false);
         let fonts = Fonts::new();
+        diag::log("gui: fonts created");
+        diag::log(&format!("gui: window {ww}x{wh} at {x},{y} (work area {work_w}x{work_h})"));
 
         let title = to_wide("Mausely Win7 - hand gesture mouse");
         let hwnd = CreateWindowExW(
@@ -1970,11 +1996,13 @@ pub fn run(models: &Path, camera_index: usize) {
             std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null_mut(),
         );
         if hwnd.is_null() {
+            diag::log(&format!("gui: CreateWindowExW FAILED (last error {})", GetLastError()));
             eprintln!("Cannot create the GUI window.");
             let mut handle = handle;
             handle.stop_and_wait(500);
             return;
         }
+        diag::log(&format!("gui: CreateWindowExW ok hwnd=0x{:X}", hwnd as usize));
 
         let overlay = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -1987,6 +2015,7 @@ pub fn run(models: &Path, camera_index: usize) {
         if !overlay.is_null() {
             SetLayeredWindowAttributes(overlay, C_KEY, 255, LWA_COLORKEY);
         }
+        diag::log(&format!("gui: overlay window 0x{:X}", overlay as usize));
 
         let mut state = Box::new(GuiState {
             name_input: String::new(),
@@ -2007,14 +2036,17 @@ pub fn run(models: &Path, camera_index: usize) {
 
         on_layout_changed(hwnd, &mut *state);
         SetTimer(hwnd, 1, 40, std::ptr::null_mut());
+        diag::log("gui: showing window");
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        diag::log("gui: message loop start");
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        diag::log("gui: message loop end");
 
         STATE.store(std::ptr::null_mut(), Ordering::SeqCst);
         if !state.overlay.is_null() {

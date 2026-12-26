@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 use mausely_core::camera::Camera;
 use mausely_core::classifier::GestureClassifier;
 use mausely_core::custom::{self, CustomModel, Sample};
+use mausely_core::diag;
 use mausely_core::features::compute_features;
 use mausely_core::geometric;
 use mausely_core::geometry::{Landmarks, Vec2};
@@ -179,7 +180,8 @@ pub struct LiveHandle {
 
 impl LiveHandle {
     pub fn snapshot(&self) -> Snapshot {
-        self.shared.state.lock().unwrap().clone()
+        // Recover from a poisoned lock so a panic elsewhere cannot kill the GUI.
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Ask the worker to turn control ON/OFF (same as Ctrl+Alt+M).
@@ -193,20 +195,20 @@ impl LiveHandle {
 
     /// The GUI changed a setting. The worker applies it and saves it to the file.
     pub fn update_settings(&self, s: Settings) {
-        *self.shared.settings.lock().unwrap() = Some(s);
+        *self.shared.settings.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
     }
 
     /// Enter or leave calibration mode.
     pub fn set_calibrating(&self, on: bool) {
         if on {
-            *self.shared.cal_first.lock().unwrap() = None;
-            *self.shared.cal_second.lock().unwrap() = None;
-            *self.shared.cal_hint.lock().unwrap() =
+            *self.shared.cal_first.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.shared.cal_second.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.shared.cal_hint.lock().unwrap_or_else(|e| e.into_inner()) =
                 "Show your index finger, then click 'Set point 1'.".into();
         } else {
-            *self.shared.cal_first.lock().unwrap() = None;
-            *self.shared.cal_second.lock().unwrap() = None;
-            *self.shared.cal_hint.lock().unwrap() = "Calibration cancelled.".into();
+            *self.shared.cal_first.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.shared.cal_second.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.shared.cal_hint.lock().unwrap_or_else(|e| e.into_inner()) = "Calibration cancelled.".into();
         }
         self.shared.calibrating.store(on, Ordering::SeqCst);
     }
@@ -228,16 +230,16 @@ impl LiveHandle {
 
     /// Custom gesture trainer: add a sample of the current hand under `name`.
     pub fn custom_add(&self, name: &str) {
-        self.shared.custom_cmds.lock().unwrap().push(CustomCmd::Add(name.to_string()));
+        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Add(name.to_string()));
     }
     pub fn custom_undo(&self) {
-        self.shared.custom_cmds.lock().unwrap().push(CustomCmd::Undo);
+        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Undo);
     }
     pub fn custom_train(&self) {
-        self.shared.custom_cmds.lock().unwrap().push(CustomCmd::Train);
+        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Train);
     }
     pub fn custom_clear(&self) {
-        self.shared.custom_cmds.lock().unwrap().push(CustomCmd::Clear);
+        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Clear);
     }
 
     /// Stop the worker and wait up to `timeout_ms` for it to release buttons and exit.
@@ -292,19 +294,31 @@ fn still_radius_px(s: &Settings) -> f32 {
 }
 
 fn set_stage(shared: &Shared, stage: &str) {
+    diag::log(&format!("worker: stage '{stage}'"));
     if let Ok(mut s) = shared.state.lock() {
         s.stage = stage.to_string();
     }
 }
 
 fn run_worker(shared: Arc<Shared>, models: PathBuf, camera_index: usize, console: bool) {
-    if let Err(e) = session(&shared, &models, camera_index, console) {
-        if let Ok(mut s) = shared.state.lock() {
-            s.error = Some(e);
-            s.stage = "Error".into();
+    diag::log(&format!(
+        "worker: start (camera #{camera_index}, models {}, console={console})",
+        models.display()
+    ));
+    match session(&shared, &models, camera_index, console) {
+        Err(e) => {
+            diag::log(&format!("worker: stopped with ERROR: {e}"));
+            if let Ok(mut s) = shared.state.lock() {
+                s.error = Some(e);
+                s.stage = "Error".into();
+            }
         }
-    } else if let Ok(mut s) = shared.state.lock() {
-        s.stage = "Stopped".into();
+        Ok(()) => {
+            diag::log("worker: stopped normally");
+            if let Ok(mut s) = shared.state.lock() {
+                s.stage = "Stopped".into();
+            }
+        }
     }
     shared.finished.store(true, Ordering::SeqCst);
 }
@@ -333,12 +347,14 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     .map_err(|e| format!("Cannot load hand models from {}: {e}", models.display()))?;
     let classifier = GestureClassifier::load(&models.join("gesture_mlp.onnx"))
         .map_err(|e| format!("Cannot load gesture model: {e}"))?;
+    diag::log("worker: hand + gesture models loaded");
 
     set_stage(shared, &format!("Opening camera #{camera_index}..."));
     let mut camera = Camera::open(camera_index).map_err(|e| format!("Camera error: {e}"))?;
+    diag::log(&format!("worker: camera #{camera_index} opened {}x{}", camera.width(), camera.height()));
     let screen = win7::virtual_desktop();
     {
-        let mut s = shared.state.lock().unwrap();
+        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         s.camera_index = camera_index;
         s.width = camera.width();
         s.height = camera.height();
@@ -399,13 +415,21 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     let mut custom_probs: Vec<f32> = Vec::new();
     let mut custom_top: Option<usize> = None;
     let mut last_world: Option<Landmarks> = None;
+    diag::log(&format!(
+        "worker: custom gestures: {} sample(s), model: {} (files: {}, {})",
+        custom_samples.len(),
+        custom_model.as_ref().map(|m| format!("{} gesture(s)", m.names.len())).unwrap_or_else(|| "none".into()),
+        ctxt.display(), cbin.display()
+    ));
+    diag::log(&format!("worker: live loop start (settings {})", path.display()));
 
     while !shared.stop.load(Ordering::SeqCst) {
         // Custom gesture trainer commands from the GUI.
         let cmds: Vec<CustomCmd> = {
-            let mut q = shared.custom_cmds.lock().unwrap();
+            let mut q = shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *q)
         };
+        let had_cmds = !cmds.is_empty();
         for cmd in cmds {
             match cmd {
                 CustomCmd::Add(raw) => {
@@ -459,8 +483,11 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 }
             }
         }
+        if had_cmds {
+            diag::log(&format!("worker: custom trainer -> {custom_msg}"));
+        }
         // New settings from the GUI.
-        if let Some(mut ns) = shared.settings.lock().unwrap().take() {
+        if let Some(mut ns) = shared.settings.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let want_test = ns.test_mode;
             ns.test_mode = false;
             // The hand area is owned by the worker (calibration), never by a GUI copy.
@@ -553,10 +580,10 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 s.settings.test_mode = test_mode;
                 s.settings.calibrating = calibrating;
                 s.test_mode = test_mode;
-                s.cal_hint = shared.cal_hint.lock().unwrap().clone();
+                s.cal_hint = shared.cal_hint.lock().unwrap_or_else(|e| e.into_inner()).clone();
             }
             fill_custom(
-                &mut shared.state.lock().unwrap(), &custom_model, &custom_samples, &custom_msg,
+                &mut shared.state.lock().unwrap_or_else(|e| e.into_inner()), &custom_model, &custom_samples, &custom_msg,
                 &custom_probs, custom_top,
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -714,9 +741,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                     }
                 }
                 Some(tip) => {
-                    let first = *shared.cal_first.lock().unwrap();
+                    let first = *shared.cal_first.lock().unwrap_or_else(|e| e.into_inner());
                     if first.is_none() {
-                        *shared.cal_first.lock().unwrap() = Some(tip);
+                        *shared.cal_first.lock().unwrap_or_else(|e| e.into_inner()) = Some(tip);
                         if let Ok(mut h) = shared.cal_hint.lock() {
                             *h = "Point 1 saved. Move your finger to the opposite corner of your area, then click 'Set point 2'.".into();
                         }
@@ -727,13 +754,13 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                         let y1 = a.y.max(tip.y);
                         if x1 - x0 < 0.10 || y1 - y0 < 0.10 {
                             // Too small: ask for both points again.
-                            *shared.cal_first.lock().unwrap() = None;
-                            *shared.cal_second.lock().unwrap() = None;
+                            *shared.cal_first.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *shared.cal_second.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if let Ok(mut h) = shared.cal_hint.lock() {
                                 *h = "Area too small. Move your finger further away and click 'Set point 1' again.".into();
                             }
                         } else {
-                            *shared.cal_second.lock().unwrap() = Some(tip);
+                            *shared.cal_second.lock().unwrap_or_else(|e| e.into_inner()) = Some(tip);
                             cur.region = ActiveRegion { x0, y0, x1, y1 };
                             cur.sanitize();
                             let _ = cur.save(&path);
@@ -845,7 +872,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
 
         frames += 1;
         {
-            let mut s = shared.state.lock().unwrap();
+            let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             s.frame = Some(frame.clone());
             s.landmarks = landmarks;
             s.hand_valid = hand_valid;
@@ -877,9 +904,9 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.width = frame.width;
             s.height = frame.height;
             s.settings_path = path.display().to_string();
-            s.cal_first = *shared.cal_first.lock().unwrap();
-            s.cal_second = *shared.cal_second.lock().unwrap();
-            s.cal_hint = shared.cal_hint.lock().unwrap().clone();
+            s.cal_first = *shared.cal_first.lock().unwrap_or_else(|e| e.into_inner());
+            s.cal_second = *shared.cal_second.lock().unwrap_or_else(|e| e.into_inner());
+            s.cal_hint = shared.cal_hint.lock().unwrap_or_else(|e| e.into_inner()).clone();
             fill_custom(&mut s, &custom_model, &custom_samples, &custom_msg, &custom_probs, custom_top);
         }
 
@@ -928,6 +955,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     if console {
         println!("\nBye. {} frames processed.", frames);
     }
+    diag::log(&format!("worker: live loop end ({frames} frames)"));
     if let Some(e) = last_err {
         return Err(e);
     }

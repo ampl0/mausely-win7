@@ -10,9 +10,9 @@ Ready builds are on the [Releases](../../releases) page:
 
 | File | What it is |
 |---|---|
-| `mausely-0.4.0-64bit.zip` | **64-bit Windows 7** main app — `mausely-x86_64-win7.exe` + `models` + test photos + README |
-| `mausely-0.4.0-32bit.zip` | **32-bit Windows 7** main app — `mausely-i686-win7.exe` + `models` + test photos + README |
-| `mausely-0.4.0-nomodel-64bit.zip` | 64-bit EXE only, **without** the big ONNX models (use your own `models` folder) |
+| `mausely-0.4.1-64bit.zip` | **64-bit Windows 7** main app — `mausely-x86_64-win7.exe` + `models` + test photos + README |
+| `mausely-0.4.1-32bit.zip` | **32-bit Windows 7** main app — `mausely-i686-win7.exe` + `models` + test photos + README |
+| `mausely-0.4.1-nomodel-64bit.zip` | 64-bit EXE only, **without** the big ONNX models (use your own `models` folder) |
 | `mausely-lab-1.2-64bit.zip` | Lab 1.2 (64-bit): 21 points + 3D mesh + `mausely-train.exe` + models |
 | `mausely-lab-1.2-32bit.zip` | Lab 1.2 (32-bit) |
 | `mausely-lab-1.2-nomodel-64bit.zip` | Lab 1.2 64-bit without the big ONNX models |
@@ -199,6 +199,20 @@ While calibrating, gestures are paused and the pointer is frozen. The pointer
 stays inside the calibrated area. The green outline on the camera picture
 shows the active area. The fake-mouse circle is click-through (it does not
 block the mouse) and never appears outside test mode.
+
+## If mausely.exe stops working (log file)
+
+Every start writes `mausely.log` next to `mausely.exe` (in the temp folder when
+the EXE folder is read-only; the previous start is kept as `mausely.prev.log`).
+It records the model files, the window creation, the first window paints, the
+worker stages (model loading, camera), the custom gesture trainer actions,
+every Rust panic, and a Windows crash (exception code and EXE offset of the
+fault). Attach this file when you report a crash. Set `MAUSELY_LOG=0` to turn
+it off, or `MAUSELY_LOG=C:\path\file.log` to choose another file.
+
+Fixed in 0.4.1: Win32 class names, window titles and font faces are now
+null-terminated UTF-16. Without the trailing 0, `CreateWindowExW` could fail
+or read past the string and crash exactly when the window opened.
 
 ## How it is built
 

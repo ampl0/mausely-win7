@@ -137,13 +137,36 @@ fn run_console(_models: &Path, _camera_index: usize) {
 }
 
 fn main() {
+    mausely_core::diag::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let models = model_dir();
+    mausely_core::diag::log(&format!("models folder: {}", models.display()));
+    if let Some(p) = mausely_core::diag::log_path() {
+        mausely_core::diag::log(&format!("log file: {}", p.display()));
+    }
+    for name in [
+        "palm_detection_mediapipe_2023feb.onnx",
+        "handpose_estimation_mediapipe_2023feb.onnx",
+        "gesture_mlp.onnx",
+    ] {
+        let p = models.join(name);
+        match std::fs::metadata(&p) {
+            Ok(m) => mausely_core::diag::log(&format!("model {name}: {} bytes", m.len())),
+            Err(e) => mausely_core::diag::log(&format!("model {name}: MISSING ({e})")),
+        }
+    }
     match args.first().map(String::as_str) {
-        Some("--selftest") | Some("selftest") => match mausely_core::selftest() {
-            Ok(()) => println!("SELFTEST PASS"),
-            Err(e) => { eprintln!("SELFTEST FAIL: {e}"); std::process::exit(1); }
-        },
+        Some("--selftest") | Some("selftest") => {
+            mausely_core::diag::log("mode: selftest");
+            match mausely_core::selftest() {
+                Ok(()) => println!("SELFTEST PASS"),
+                Err(e) => {
+                    mausely_core::diag::log(&format!("selftest failed: {e}"));
+                    eprintln!("SELFTEST FAIL: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("--benchmark") => {
             let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(300);
             let t0 = std::time::Instant::now();
