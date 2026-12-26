@@ -155,7 +155,7 @@ fn argmax(p: &[f32]) -> usize {
     best
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GestureConfig {
     pub ema_alpha: f32,
     pub enter_prob: f32,
@@ -179,6 +179,8 @@ pub struct GestureConfig {
     pub dwell_rearm_px: f32,
     /// Function assigned to each gesture.
     pub funcs: [Func; NUM_POSES],
+    /// Function of each personal gesture class (after the 11 built-in ones).
+    pub extra_funcs: Vec<Func>,
 }
 impl Default for GestureConfig {
     fn default() -> Self {
@@ -189,6 +191,7 @@ impl Default for GestureConfig {
             fist_hold_us: 800_000, fist_rearm_us: 300_000, offset_decay: 0.85,
             dwell_click: true, dwell_us: 900_000, dwell_radius_px: 10.0, dwell_rearm_px: 28.0,
             funcs: DEFAULT_FUNCS,
+            extra_funcs: Vec::new(),
         }
     }
 }
@@ -219,11 +222,14 @@ pub struct EngineOutput {
 pub struct GestureEngine {
     cfg: GestureConfig,
     enabled: bool,
-    pose: Option<Pose>, // None = no hand (last model gesture)
+    /// Current gesture slot: 0..NUM_POSES built-in, NUM_POSES.. personal.
+    slot: Option<usize>,
+    pose: Option<Pose>, // built-in gesture of the current slot (None = personal / no hand)
     func: Option<Func>, // None = no hand (active function)
-    ema: PoseProbs,
+    ema: Vec<f32>,
+    probs: Vec<f32>,
     ema_init: bool,
-    candidate: Option<Pose>,
+    candidate: Option<usize>,
     candidate_frames: i32,
     need_move_first: bool,
     left_down: bool,
@@ -256,8 +262,8 @@ impl Default for GestureEngine {
 impl GestureEngine {
     pub fn new() -> Self {
         Self {
-            cfg: GestureConfig::default(), enabled: false, pose: None, func: None,
-            ema: [0.0; NUM_POSES], ema_init: false, candidate: None, candidate_frames: 0,
+            cfg: GestureConfig::default(), enabled: false, slot: None, pose: None, func: None,
+            ema: Vec::new(), probs: Vec::new(), ema_init: false, candidate: None, candidate_frames: 0,
             need_move_first: false, left_down: false, right_down: false, frozen: false,
             freeze_pos: Vec2::default(), freeze_anchor: Vec2::default(), offset: Vec2::default(),
             cursor_out: Vec2::default(), history: VecDeque::new(), last_click_us: -1_000_000_000,
@@ -280,17 +286,29 @@ impl GestureEngine {
         self.dwell_start_us = 0;
     }
     pub fn set_config(&mut self, c: GestureConfig) { self.cfg = c; }
-    pub fn config(&self) -> GestureConfig { self.cfg }
+    pub fn config(&self) -> GestureConfig { self.cfg.clone() }
+    fn total_slots(&self) -> usize { NUM_POSES + self.cfg.extra_funcs.len() }
+    /// Function assigned to a gesture slot.
+    pub fn func_of(&self, slot: usize) -> Func {
+        if slot < NUM_POSES {
+            self.cfg.funcs[slot]
+        } else {
+            self.cfg.extra_funcs.get(slot - NUM_POSES).copied().unwrap_or(Func::Off)
+        }
+    }
     pub fn set_enabled(&mut self, on: bool, out: &mut MouseActions) {
         if !on { self.release_buttons(out); }
         if on != self.enabled { self.reset_dwell(); }
         self.enabled = on;
     }
     pub fn enabled(&self) -> bool { self.enabled }
+    /// Built-in gesture that is active now (None for a personal gesture or no hand).
     pub fn pose(&self) -> Option<Pose> { self.pose }
-    /// Function that the current model gesture is assigned to.
+    /// Gesture slot that is active now (0..NUM_POSES built-in, then personal ones).
+    pub fn slot(&self) -> Option<usize> { self.slot }
+    /// Function that the current gesture is assigned to.
     pub fn func(&self) -> Option<Func> { self.func }
-    pub fn smoothed_probs(&self) -> PoseProbs { self.ema }
+    pub fn smoothed_probs(&self) -> Vec<f32> { self.ema.clone() }
     pub fn counters(&self) -> &GestureCounters { &self.counters }
     pub fn frozen(&self) -> bool { self.frozen }
     pub fn cursor(&self) -> Vec2 { self.cursor_out }
@@ -367,13 +385,38 @@ impl GestureEngine {
     }
 
     pub fn update(&mut self, inp: &EngineInput) -> EngineOutput {
+        self.update_with(inp, &[])
+    }
+
+    /// Update with the probabilities of the personal gesture classes
+    /// (in the same order as `GestureConfig::extra_funcs`). Their slots are
+    /// NUM_POSES, NUM_POSES + 1, ...
+    pub fn update_with(&mut self, inp: &EngineInput, extra: &[f32]) -> EngineOutput {
         let mut res = EngineOutput::default();
         let out = &mut res.actions;
+        let n = self.total_slots();
+        if self.ema.len() != n {
+            self.ema = vec![0.0; n];
+            self.probs = vec![0.0; n];
+            self.ema_init = false;
+            if self.slot.map(|s| s >= n).unwrap_or(false) {
+                // The active personal gesture was removed: let go of every button.
+                self.release_buttons(out);
+                self.slot = None;
+                self.pose = None;
+                self.func = None;
+                self.frozen = false;
+                self.offset = Vec2::default();
+                self.candidate_frames = 0;
+                self.reset_dwell();
+            }
+        }
 
         if !inp.hand_present {
             self.release_buttons(out);
             if self.func == Some(Func::Toggle) { self.fist_end_us = inp.time_us; }
             self.pose = None;
+            self.slot = None;
             self.func = None;
             self.ema_init = false;
             self.candidate_frames = 0;
@@ -384,26 +427,33 @@ impl GestureEngine {
             return res;
         }
 
-        if !self.ema_init { self.ema = inp.probs; self.ema_init = true; }
-        else {
-            for i in 0..NUM_POSES {
-                self.ema[i] = self.cfg.ema_alpha * inp.probs[i] + (1.0 - self.cfg.ema_alpha) * self.ema[i];
+        self.probs[..NUM_POSES].copy_from_slice(&inp.probs);
+        for i in NUM_POSES..n {
+            self.probs[i] = extra.get(i - NUM_POSES).copied().unwrap_or(0.0).max(0.0);
+        }
+        if !self.ema_init {
+            self.ema.copy_from_slice(&self.probs);
+            self.ema_init = true;
+        } else {
+            for i in 0..n {
+                self.ema[i] = self.cfg.ema_alpha * self.probs[i] + (1.0 - self.cfg.ema_alpha) * self.ema[i];
             }
         }
-        let best = Pose::from_index(argmax(&self.ema)).unwrap_or(Pose::Move);
+        let best = argmax(&self.ema[..n]);
 
-        if self.pose.is_none() {
+        if self.slot.is_none() {
+            self.slot = Some(0);
             self.pose = Some(Pose::Move);
-            self.need_move_first = self.cfg.funcs[Pose::Move as usize].is_click();
-            let f = self.cfg.funcs[Pose::Move as usize];
-            self.func = Some(f);
-            self.enter_func(f, inp, out);
+            let f0 = self.func_of(0);
+            self.need_move_first = f0.is_click();
+            self.func = Some(f0);
+            self.enter_func(f0, inp, out);
         }
-        if self.need_move_first && best == Pose::Move && self.ema[0] >= self.cfg.enter_prob {
+        if self.need_move_first && best == 0 && self.ema[0] >= self.cfg.enter_prob {
             self.need_move_first = false;
         }
 
-        let best_func = self.cfg.funcs[best as usize];
+        let best_func = self.func_of(best);
         let allowed = !(self.need_move_first && best_func.is_click());
         // Click gestures start a little easier so quick pinches are not lost.
         let enter = if best_func.is_click() {
@@ -411,8 +461,8 @@ impl GestureEngine {
         } else {
             self.cfg.enter_prob
         };
-        let cur = self.pose.unwrap();
-        if best != cur && allowed && self.ema[best as usize] >= enter && self.ema[cur as usize] <= self.cfg.exit_prob {
+        let cur = self.slot.unwrap_or(0);
+        if best != cur && allowed && self.ema[best] >= enter && self.ema[cur] <= self.cfg.exit_prob {
             if self.candidate == Some(best) { self.candidate_frames += 1; } else { self.candidate_frames = 1; }
             self.candidate = Some(best);
         } else {
@@ -420,13 +470,13 @@ impl GestureEngine {
             self.candidate = None;
         }
         if self.candidate_frames >= self.cfg.enter_frames {
-            let nf = self.cfg.funcs[best as usize];
-            self.pose = Some(best);
+            self.slot = Some(best);
+            self.pose = if best < NUM_POSES { Pose::from_index(best) } else { None };
             self.candidate_frames = 0;
-            if Some(nf) != self.func {
+            if Some(best_func) != self.func {
                 if let Some(old) = self.func { self.exit_func(old, inp, out); }
-                self.func = Some(nf);
-                self.enter_func(nf, inp, out);
+                self.func = Some(best_func);
+                self.enter_func(best_func, inp, out);
             }
         }
 

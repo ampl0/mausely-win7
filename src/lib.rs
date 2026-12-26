@@ -12,6 +12,7 @@ pub mod geometric;
 pub mod geometry;
 pub mod gesture;
 pub mod gesture_net;
+pub mod live;
 pub mod mouse;
 pub mod settings;
 pub mod smoother;

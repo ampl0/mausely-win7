@@ -21,8 +21,6 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod gui;
-#[cfg(windows)]
-mod live;
 
 fn model_dir() -> PathBuf {
     if let Ok(p) = std::env::var("MAUSELY_MODELS") {
@@ -105,19 +103,19 @@ fn run_image(models: &Path, image: &str) {
 }
 
 #[cfg(windows)]
-fn run_gui(models: &Path, camera_index: usize) {
-    gui::run(models, camera_index);
+fn run_gui(models: &Path, camera_index: usize, replay: Option<PathBuf>) {
+    gui::run(models, camera_index, replay);
 }
 
 #[cfg(not(windows))]
-fn run_gui(_models: &Path, _camera_index: usize) {
+fn run_gui(_models: &Path, _camera_index: usize, _replay: Option<PathBuf>) {
     eprintln!("The live GUI needs Windows (webcam + mouse injection).");
     std::process::exit(1);
 }
 
 #[cfg(windows)]
-fn run_console(models: &Path, camera_index: usize) {
-    let mut handle = live::spawn(models.to_path_buf(), camera_index, true);
+fn run_console(models: &Path, camera_index: usize, replay: Option<PathBuf>) {
+    let mut handle = mausely_core::live::spawn(models.to_path_buf(), camera_index, true, replay);
     while !handle.is_finished() {
         if mausely_core::win7::escape_pressed() {
             break;
@@ -132,13 +130,22 @@ fn run_console(models: &Path, camera_index: usize) {
 }
 
 #[cfg(not(windows))]
-fn run_console(_models: &Path, _camera_index: usize) {
-    run_gui(_models, _camera_index);
+fn run_console(_models: &Path, _camera_index: usize, _replay: Option<PathBuf>) {
+    run_gui(_models, _camera_index, _replay);
 }
 
 fn main() {
     mausely_core::diag::init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // --replay <photo or folder>: use photos instead of the webcam (testing,
+    // demos and teaching without a camera).
+    let mut replay: Option<PathBuf> = None;
+    if let Some(i) = args.iter().position(|a| a == "--replay") {
+        if let Some(p) = args.get(i + 1) {
+            replay = Some(PathBuf::from(p));
+        }
+        args.drain(i..(i + 2).min(args.len()));
+    }
     let models = model_dir();
     mausely_core::diag::log(&format!("models folder: {}", models.display()));
     if let Some(p) = mausely_core::diag::log_path() {
@@ -214,13 +221,13 @@ fn main() {
         }
         Some("--camera") | Some("--gui") => {
             let idx: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-            run_gui(&models, idx);
+            run_gui(&models, idx, replay);
         }
         Some("--console") => {
             let idx: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-            run_console(&models, idx);
+            run_console(&models, idx, replay);
         }
-        None => run_gui(&models, 0),
+        None => run_gui(&models, 0, replay),
         Some("-h") | Some("--help") | Some("help") => {
             println!("mausely (win7) — rust hand-gesture mouse");
             println!("Usage:");
@@ -230,6 +237,7 @@ fn main() {
             println!("  mausely --list-cameras      list cameras");
             println!("  mausely --camera-test [N]   grab one frame and print its info");
             println!("  mausely --image photo.jpg   test tracking + gestures on a photo");
+            println!("  mausely --replay <photo|dir>  use photos instead of the webcam (try or teach without a camera)");
             println!("  mausely --selftest | --benchmark [N]");
             println!("  mausely --help              show this help");
             println!();

@@ -204,6 +204,7 @@ impl Settings {
             dwell_radius_px: 10.0,
             dwell_rearm_px: 28.0,
             funcs: self.funcs,
+            extra_funcs: Vec::new(),
             ..GestureConfig::default()
         }
     }
@@ -231,6 +232,17 @@ impl Settings {
             let k = k.trim();
             let v = v.trim();
             match k {
+                "test_mode" => {}
+                _ => s.parse_key(k, v),
+            }
+        }
+        s.sanitize();
+        s
+    }
+
+    fn parse_key(&mut self, k: &str, v: &str) {
+        let s = self;
+        match k {
                 "pointer" => {
                     s.pointer = if v.eq_ignore_ascii_case("palm") {
                         PointerMode::Palm
@@ -302,14 +314,82 @@ impl Settings {
                 "region_x1" => { if let Ok(x) = v.parse::<f32>() { s.region.x1 = x; } }
                 "region_y1" => { if let Ok(y) = v.parse::<f32>() { s.region.y1 = y; } }
                 _ => {}
+        }
+    }
+
+    /// True when a key in mausely.ini belongs to this app (used to keep
+    /// unknown lines when the user edits the file by hand).
+    fn is_known_key(k: &str) -> bool {
+        matches!(
+            k,
+            "pointer" | "stability" | "speed" | "deadzone" | "fist_hold_ms" | "scroll_speed"
+                | "drag_level" | "smart_scroll" | "tap_click" | "dwell_click" | "dwell_ms"
+                | "fast_search" | "hand_side" | "beep" | "region_x0" | "region_y0" | "region_x1"
+                | "region_y1"
+        ) || FUNC_INI_KEYS.iter().any(|key| *key == k)
+    }
+
+    /// Apply a hand-edited text: only the keys given there change.
+    pub fn apply_ini(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if Self::is_known_key(k) {
+                self.parse_key(k, v);
             }
         }
-        s.sanitize();
-        s
+        self.sanitize();
+    }
+
+    /// Save the settings, keeping comments and keys the user added by hand.
+    pub fn save_merged(&self, path: &Path) -> std::io::Result<()> {
+        let own = self.to_ini();
+        let mut own_lines: Vec<&str> = own.lines().collect();
+        let mut out = String::new();
+        out.push_str(&format!("# mausely settings (version {})\n", env!("CARGO_PKG_VERSION")));
+        if let Ok(old) = std::fs::read_to_string(path) {
+            for line in old.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with("# mausely settings") {
+                    continue;
+                }
+                let Some((k, _)) = t.split_once('=') else {
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                };
+                let k = k.trim();
+                if let Some(rest) = own_lines.iter().position(|l| l.split_once('=').map(|(a, _)| a == k).unwrap_or(false)) {
+                    out.push_str(own_lines[rest]);
+                    out.push('\n');
+                    own_lines.remove(rest);
+                } else if !Self::is_known_key(k) {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        for l in own_lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        let p = path.to_path_buf();
+        if let Some(name) = p.file_name() {
+            let tmp = path.with_file_name(format!("{}.tmp", name.to_string_lossy()));
+            if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+        }
+        std::fs::write(path, out)
     }
 
     pub fn to_ini(&self) -> String {
-        let mut out = format!(
+        let mut out = format!("# mausely settings (version {})\n", env!("CARGO_PKG_VERSION"));
+        out.push_str(&format!(
             "pointer={}\nstability={}\nspeed={}\ndeadzone={}\nfist_hold_ms={}\nscroll_speed={}\ndrag_level={}\nsmart_scroll={}\ntap_click={}\ndwell_click={}\ndwell_ms={}\nfast_search={}\nhand_side={}\nbeep={}\nregion_x0={:.4}\nregion_y0={:.4}\nregion_x1={:.4}\nregion_y1={:.4}\n",
             match self.pointer {
                 PointerMode::IndexTip => "index",
@@ -332,7 +412,7 @@ impl Settings {
             self.region.y0,
             self.region.x1,
             self.region.y1,
-        );
+        ));
         for i in 0..NUM_POSES {
             out.push_str(&format!("{}={}\n", FUNC_INI_KEYS[i], self.funcs[i].key()));
         }
@@ -347,7 +427,7 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.to_ini())
+        self.save_merged(path)
     }
 }
 

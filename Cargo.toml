@@ -1,6 +1,6 @@
 [package]
 name = "mausely-win7"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "Lightweight, fast hand-gesture mouse for Windows 7 and newer (Rust port of mausely core)."
 license = "MIT"

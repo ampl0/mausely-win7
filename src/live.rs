@@ -1,40 +1,88 @@
 //! Shared live pipeline (camera -> hand tracking -> gesture AI -> mouse output).
 //! Runs on a worker thread so the console and the GUI use the same code.
-#![cfg(windows)]
+//!
+//! The personal gesture trainer (`Trainer`) is OS independent and covered by
+//! the end-to-end test `tests/teach_test.rs`; only the live loop is Windows.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::sync::Arc;
+#[cfg(windows)]
 use std::thread::JoinHandle;
 
-use mausely_core::camera::Camera;
-use mausely_core::classifier::GestureClassifier;
-use mausely_core::custom::{self, CustomModel, Sample};
-use mausely_core::diag;
-use mausely_core::features::compute_features;
-use mausely_core::geometric;
-use mausely_core::geometry::{Landmarks, Vec2};
-use mausely_core::gesture::{EngineInput, Func, GestureEngine, Pose, PoseProbs, MODEL_POSES, NUM_POSES};
-use mausely_core::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
-use mausely_core::settings::{self, HandSide, PointerMode, Settings};
-use mausely_core::smoother::{OneEuroFilter, Stabilizer};
-use mausely_core::tap::TapClicker;
-use mausely_core::vision::{Frame, HandTracker, TrackerTimes};
-use mausely_core::win7;
+#[cfg(windows)]
+use crate::camera::Camera;
+#[cfg(windows)]
+use crate::classifier::GestureClassifier;
+use crate::custom::{self, PersonalModel, Sample};
+#[cfg(windows)]
+use crate::diag;
+#[cfg(windows)]
+use crate::features::compute_features;
+#[cfg(windows)]
+use crate::geometric;
+#[cfg(windows)]
+use crate::geometry::Vec2;
+use crate::geometry::Landmarks;
+#[cfg(windows)]
+use crate::gesture::{EngineInput, GestureEngine, Pose, PoseProbs, MODEL_POSES};
+use crate::gesture::{Func, NUM_POSES};
+#[cfg(windows)]
+use crate::mouse::{ActiveRegion, CursorMapper, MouseAction, MouseActionType, ScreenRect};
+#[cfg(windows)]
+use crate::settings::{self, PointerMode};
+#[cfg(windows)]
+use crate::settings::HandSide;
+use crate::settings::Settings;
+#[cfg(windows)]
+use crate::smoother::{OneEuroFilter, Stabilizer};
+#[cfg(windows)]
+use crate::tap::TapClicker;
+use crate::vision::Frame;
+#[cfg(windows)]
+use crate::vision::TrackerTimes;
+#[cfg(windows)]
+use crate::vision::HandTracker;
+#[cfg(windows)]
+use crate::win7;
 
 /// Display names for every gesture (5 model classes + 6 geometric ones).
-pub use mausely_core::gesture::POSE_NAMES;
+pub use crate::gesture::POSE_NAMES;
 
-/// Commands from the GUI for the custom gesture trainer (run by the worker).
+/// Commands from the GUI for the personal gesture trainer (run by the worker).
 pub enum CustomCmd {
-    Add(String),
-    Undo,
+    /// Save a sample of the current hand. `None` = use the draft name typed in the GUI.
+    Add(Option<String>),
+    /// Delete one sample: (gesture name, index among that gesture's samples).
+    Delete(String, usize),
+    /// Delete all samples of a gesture (also removes its function entry).
+    DeleteGesture(String),
+    /// Delete all samples of every gesture (keeps the function entries).
+    ClearAll,
+    /// Train the personal model from the saved samples and save it.
     Train,
-    Clear,
+    /// Change the function of a custom gesture.
+    SetFunc(String, Func),
+    /// Remove the trained model (samples are kept).
+    Untrain,
+}
+
+/// One saved sample as the GUI sees it (name + preview thumbnail).
+#[derive(Clone)]
+pub struct SampleView {
+    pub name: String,
+    /// Index of this sample among the samples of the same gesture.
+    pub idx: usize,
+    /// Mirrored thumbnail (BGRA, 84x63), empty when the sample has none.
+    pub thumb: Arc<Vec<u8>>,
 }
 
 /// A copy of the live state, taken by the GUI once per paint.
 #[derive(Clone)]
+#[cfg(windows)]
 pub struct Snapshot {
     pub stage: String,
     pub error: Option<String>,
@@ -89,20 +137,38 @@ pub struct Snapshot {
     pub cal_second: Option<Vec2>,
     /// Short status / hint about calibration or the hand area.
     pub cal_hint: String,
-    /// Custom gestures taught by the user (names of the loaded model).
+    /// Names of the trained personal-model classes (built-in + custom).
     pub custom_names: Vec<String>,
-    /// Live confidence of every custom gesture (same order as custom_names).
+    /// Live confidence of every personal gesture (same order as custom_names).
     pub custom_probs: Vec<f32>,
-    /// Best custom gesture when its confidence is at least ACTIVE_CONF.
+    /// Best personal gesture (index in custom_names) when confident enough.
     pub custom_top: Option<usize>,
-    /// Number of saved samples per custom gesture.
+    /// Number of saved samples per personal gesture.
     pub custom_counts: Vec<usize>,
     /// Total saved custom samples.
     pub custom_samples: usize,
-    /// Status line of the custom gesture trainer.
+    /// Status line of the personal gesture trainer.
     pub custom_msg: String,
+    /// Custom gesture names and their functions (slots 11, 12, ... in this order).
+    pub custom_list: Vec<(String, Func)>,
+    /// Active gesture slot (0..11 built-in, 11+ custom_list index).
+    pub slot: Option<usize>,
+    /// Live probability of every custom gesture slot (same order as custom_list).
+    pub slot_probs: Vec<f32>,
+    /// Saved sample count of every gesture: 11 built-in, then custom_list.
+    pub counts: Vec<usize>,
+    /// True while the Train tab is open: control is paused and the fist
+    /// cannot turn it on.
+    pub suspended: bool,
+    /// Saved samples (all gestures) with thumbnails, for the Samples tab.
+    pub samples: Arc<Vec<SampleView>>,
+    /// True when the trained model matches the saved samples.
+    pub trained: bool,
+    /// Summary of the trained model (accuracy), empty when none.
+    pub model_summary: String,
 }
 
+#[cfg(windows)]
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
@@ -147,10 +213,19 @@ impl Default for Snapshot {
             custom_counts: Vec::new(),
             custom_samples: 0,
             custom_msg: String::new(),
+            custom_list: Vec::new(),
+            slot: None,
+            slot_probs: Vec::new(),
+            counts: Vec::new(),
+            suspended: false,
+            samples: Arc::new(Vec::new()),
+            trained: false,
+            model_summary: String::new(),
         }
     }
 }
 
+#[cfg(windows)]
 struct Shared {
     state: Mutex<Snapshot>,
     /// New settings from the GUI. The worker applies them and writes the file.
@@ -162,6 +237,8 @@ struct Shared {
     pause_video: AtomicBool,
     /// Calibration in progress: gestures pause and the pointer is frozen.
     calibrating: AtomicBool,
+    /// Pause control while the Train tab is open (the fist cannot turn it on).
+    suspend: AtomicBool,
     /// Ask the worker to save the current index fingertip as a calibration point.
     capture_cal: AtomicBool,
     /// Ask the worker to put the hand area back to the default values.
@@ -173,11 +250,116 @@ struct Shared {
     custom_cmds: Mutex<Vec<CustomCmd>>,
 }
 
+#[cfg(windows)]
 pub struct LiveHandle {
     shared: Arc<Shared>,
     join: Option<JoinHandle<()>>,
 }
 
+/// Photo replay: a small set of photos used as the camera picture, so the
+/// whole app (tracking, teaching, test mode) can be tried without a webcam.
+/// `mausely --replay <file or folder>`
+#[cfg(windows)]
+struct ReplayCam {
+    frames: Vec<Frame>,
+    next_idx: usize,
+    next_at: std::time::Instant,
+    seq: u64,
+}
+
+#[cfg(windows)]
+impl ReplayCam {
+    fn open(path: &Path) -> Result<Self, String> {
+        let mut files: Vec<PathBuf> = if path.is_file() {
+            vec![path.to_path_buf()]
+        } else {
+            let rd = std::fs::read_dir(path)
+                .map_err(|e| format!("Replay: cannot read {}: {e}", path.display()))?;
+            let mut v: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    matches!(
+                        p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                        Some("jpg") | Some("jpeg")
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        files.truncate(60);
+        if files.is_empty() {
+            return Err(format!("Replay: no .jpg photos in {}", path.display()));
+        }
+        let mut frames = Vec::with_capacity(files.len());
+        for f in &files {
+            frames.push(crate::vision::load_jpeg(f)?);
+        }
+        Ok(Self { frames, next_idx: 0, next_at: std::time::Instant::now(), seq: 0 })
+    }
+
+    fn width(&self) -> i32 {
+        self.frames.first().map(|f| f.width).unwrap_or(0)
+    }
+    fn height(&self) -> i32 {
+        self.frames.first().map(|f| f.height).unwrap_or(0)
+    }
+    /// Returns the photos one after the other at about 12 frames per second.
+    fn read(&mut self) -> Result<Frame, String> {
+        if self.frames.is_empty() {
+            return Err("Replay: no photos".into());
+        }
+        let now = std::time::Instant::now();
+        if now < self.next_at {
+            std::thread::sleep(self.next_at - now);
+        }
+        let mut f = self.frames[self.next_idx].clone();
+        self.next_idx = (self.next_idx + 1) % self.frames.len();
+        self.next_at = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        f.arrival_us = crate::now_us();
+        f.index = self.seq;
+        self.seq += 1;
+        Ok(f)
+    }
+}
+
+#[cfg(windows)]
+enum CameraSource {
+    Cam(Camera),
+    Replay(ReplayCam),
+}
+
+#[cfg(windows)]
+impl CameraSource {
+    fn width(&self) -> i32 {
+        match self {
+            CameraSource::Cam(c) => c.width(),
+            CameraSource::Replay(r) => r.width(),
+        }
+    }
+    fn height(&self) -> i32 {
+        match self {
+            CameraSource::Cam(c) => c.height(),
+            CameraSource::Replay(r) => r.height(),
+        }
+    }
+    fn read(&mut self) -> Result<Frame, String> {
+        match self {
+            CameraSource::Cam(c) => c.read(),
+            CameraSource::Replay(r) => r.read(),
+        }
+    }
+}
+
+/// Plan of the personal model classes (rebuilt when samples/training change).
+fn make_plan(trainer: &Trainer) -> Vec<Option<(usize, f32)>> {
+    match &trainer.model {
+        Some(m) => custom::plan(&trainer.funcs, m, &trainer.samples, &POSE_NAMES, NUM_POSES),
+        None => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
 impl LiveHandle {
     pub fn snapshot(&self) -> Snapshot {
         // Recover from a poisoned lock so a panic elsewhere cannot kill the GUI.
@@ -213,6 +395,11 @@ impl LiveHandle {
         self.shared.calibrating.store(on, Ordering::SeqCst);
     }
 
+    /// Pause / resume control while the Train tab is open.
+    pub fn set_suspended(&self, on: bool) {
+        self.shared.suspend.store(on, Ordering::SeqCst);
+    }
+
     /// Save the current index fingertip as the next calibration point.
     pub fn capture_cal_point(&self) {
         self.shared.capture_cal.store(true, Ordering::SeqCst);
@@ -228,18 +415,56 @@ impl LiveHandle {
         self.shared.pause_video.store(on, Ordering::SeqCst);
     }
 
-    /// Custom gesture trainer: add a sample of the current hand under `name`.
-    pub fn custom_add(&self, name: &str) {
-        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Add(name.to_string()));
+    /// Custom gesture trainer: save a sample of the current hand.
+    /// `None` = use the draft name typed in the GUI.
+    pub fn custom_add(&self, name: Option<&str>) {
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::Add(name.map(|s| s.to_string())));
     }
-    pub fn custom_undo(&self) {
-        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Undo);
+    pub fn custom_delete(&self, name: &str, idx: usize) {
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::Delete(name.to_string(), idx));
+    }
+    pub fn custom_delete_gesture(&self, name: &str) {
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::DeleteGesture(name.to_string()));
+    }
+    pub fn custom_clear_all(&self) {
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::ClearAll);
     }
     pub fn custom_train(&self) {
-        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Train);
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::Train);
     }
-    pub fn custom_clear(&self) {
-        self.shared.custom_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(CustomCmd::Clear);
+    pub fn custom_untrain(&self) {
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::Untrain);
+    }
+    pub fn custom_set_func(&self, name: &str, f: Func) {
+        self.shared
+            .custom_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CustomCmd::SetFunc(name.to_string(), f));
     }
 
     /// Stop the worker and wait up to `timeout_ms` for it to release buttons and exit.
@@ -258,7 +483,8 @@ impl LiveHandle {
 }
 
 /// Start the worker thread. It loads the AI models and opens the camera by itself.
-pub fn spawn(models: PathBuf, camera_index: usize, console: bool) -> LiveHandle {
+#[cfg(windows)]
+pub fn spawn(models: PathBuf, camera_index: usize, console: bool, replay: Option<PathBuf>) -> LiveHandle {
     let path = settings::settings_file();
     let mut saved = Settings::load(&path);
     saved.test_mode = false;
@@ -276,6 +502,7 @@ pub fn spawn(models: PathBuf, camera_index: usize, console: bool) -> LiveHandle 
         finished: AtomicBool::new(false),
         pause_video: AtomicBool::new(false),
         calibrating: AtomicBool::new(false),
+        suspend: AtomicBool::new(false),
         capture_cal: AtomicBool::new(false),
         reset_region: AtomicBool::new(false),
         cal_first: Mutex::new(None),
@@ -284,15 +511,17 @@ pub fn spawn(models: PathBuf, camera_index: usize, console: bool) -> LiveHandle 
         custom_cmds: Mutex::new(Vec::new()),
     });
     let sh = shared.clone();
-    let join = std::thread::spawn(move || run_worker(sh, models, camera_index, console));
+    let join = std::thread::spawn(move || run_worker(sh, models, camera_index, console, replay));
     LiveHandle { shared, join: Some(join) }
 }
 
 /// Hold radius (screen pixels) for the tremor hold: dead zone plus a small margin.
+#[cfg(windows)]
 fn still_radius_px(s: &Settings) -> f32 {
     s.deadzone_px().max(4.0) + 2.0
 }
 
+#[cfg(windows)]
 fn set_stage(shared: &Shared, stage: &str) {
     diag::log(&format!("worker: stage '{stage}'"));
     if let Ok(mut s) = shared.state.lock() {
@@ -300,12 +529,13 @@ fn set_stage(shared: &Shared, stage: &str) {
     }
 }
 
-fn run_worker(shared: Arc<Shared>, models: PathBuf, camera_index: usize, console: bool) {
+#[cfg(windows)]
+fn run_worker(shared: Arc<Shared>, models: PathBuf, camera_index: usize, console: bool, replay: Option<PathBuf>) {
     diag::log(&format!(
         "worker: start (camera #{camera_index}, models {}, console={console})",
         models.display()
     ));
-    match session(&shared, &models, camera_index, console) {
+    match session(&shared, &models, camera_index, console, replay.as_deref()) {
         Err(e) => {
             diag::log(&format!("worker: stopped with ERROR: {e}"));
             if let Ok(mut s) = shared.state.lock() {
@@ -323,21 +553,321 @@ fn run_worker(shared: Arc<Shared>, models: PathBuf, camera_index: usize, console
     shared.finished.store(true, Ordering::SeqCst);
 }
 
-/// Copy the custom gesture trainer state into the snapshot the GUI reads.
+/// Display names of the 11 built-in gestures as `String`s (for counts).
+#[cfg(windows)]
+fn builtin_names() -> Vec<String> {
+    POSE_NAMES.iter().map(|s| s.to_string()).collect()
+}
+
+/// Slot of a built-in gesture with this name (personal samples of a built-in
+/// gesture map to its normal slot and need no custom entry).
+pub fn builtin_index(name: &str) -> Option<usize> {
+    POSE_NAMES.iter().position(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// State of the personal gesture trainer, kept together on the worker.
+pub struct Trainer {
+    samples: Vec<Sample>,
+    model: Option<PersonalModel>,
+    /// Custom gesture names and functions (slots 11, 12, ...).
+    funcs: Vec<(String, Func)>,
+    msg: String,
+    /// Saved sample file (`gesture_samples.bin`).
+    samples_path: PathBuf,
+    /// Saved personal model file (`personal_model.bin`).
+    model_path: PathBuf,
+    /// Function file (`gesture_funcs.txt`).
+    funcs_path: PathBuf,
+    /// Samples changed since the last training run.
+    dirty: bool,
+    /// Thumbnails for the GUI (rebuilt when samples change).
+    views: Arc<Vec<SampleView>>,
+    /// A sample was auto-added and a retrain failed (samples and model differ).
+    add_retrain: bool,
+}
+
+impl Trainer {
+    /// Open (or create) the personal gesture files next to `near`.
+    pub fn open(near: &Path) -> Self {
+        let samples_path = near.with_file_name("gesture_samples.bin");
+        let legacy = near.with_file_name("custom_gestures.txt");
+        let model_path = near.with_file_name("personal_model.bin");
+        let funcs_path = near.with_file_name("gesture_funcs.txt");
+        // First start after 0.4.x: import the old files.
+        let old_model = near.with_file_name("custom_gestures.bin");
+        let samples = custom::load_samples(&samples_path, Some(&legacy));
+        let mut funcs = custom::load_funcs(&funcs_path);
+        if !legacy.as_os_str().is_empty() && legacy.exists() {
+            let mut dirty = false;
+            // Names from old samples that have no function entry get one (Off).
+            for n in custom::names_of(&samples) {
+                if builtin_index(&n).is_none() && !funcs.iter().any(|(f, _)| f == &n) {
+                    funcs.push((n, Func::Off));
+                    dirty = true;
+                }
+            }
+            if !samples_path.exists() && !samples.is_empty() {
+                let _ = custom::save_samples(&samples_path, &samples);
+                dirty = true;
+            }
+            for p in [&legacy, &old_model] {
+                let _ = std::fs::rename(p, p.with_extension("old"));
+            }
+            if dirty {
+                let _ = custom::save_funcs(&funcs_path, &funcs);
+            }
+        }
+        let model = PersonalModel::load(&model_path).ok();
+        // The saved model may be older than the saved samples (a sample was
+        // added or deleted and the app closed before retraining).
+        let stale = model.as_ref().map(|m| m.samples != samples.len()).unwrap_or(false);
+        let mut t = Trainer {
+            samples, model, funcs, msg: String::new(), samples_path, model_path, funcs_path,
+            dirty: stale, views: Arc::new(Vec::new()), add_retrain: false,
+        };
+        if t.dirty {
+            t.msg = format!(
+                "Model trained on {} sample(s), but {} sample(s) are saved. Press 'Train now'.",
+                t.model.as_ref().map(|m| m.samples).unwrap_or(0), t.samples.len()
+            );
+        } else if t.model.is_none() && !t.samples.is_empty() {
+            t.msg = "Saved samples found. Press 'Train now' to build the personal model.".into();
+        } else if t.model.is_some() {
+            t.msg = t.model.as_ref().map(|m| m.summary()).unwrap_or_default();
+        } else {
+            t.msg = "No personal gestures yet: pick a gesture name, save samples, then Train.".into();
+        }
+        t.rebuild_views();
+        t
+    }
+
+    /// Group the samples by gesture name (in first-use order) for the grid.
+    fn rebuild_views(&mut self) {
+        let names = custom::names_of(&self.samples);
+        let mut views: Vec<SampleView> = Vec::with_capacity(self.samples.len());
+        for n in &names {
+            let mut idx = 0usize;
+            for sm in self.samples.iter().filter(|s| &s.name == n) {
+                let (_, _, t) = custom::thumb_dims(&sm.thumb);
+                views.push(SampleView { name: sm.name.clone(), idx, thumb: Arc::new(t.to_vec()) });
+                idx += 1;
+            }
+        }
+        self.views = Arc::new(views);
+    }
+
+    #[cfg(windows)]
+    fn names(&self) -> Vec<String> {
+        self.model.as_ref().map(|m| m.names.clone()).unwrap_or_default()
+    }
+
+    fn save_samples(&mut self) {
+        if let Err(e) = custom::save_samples(&self.samples_path, &self.samples) {
+            self.msg = e;
+        }
+    }
+
+    fn save_funcs(&mut self) {
+        if let Err(e) = custom::save_funcs(&self.funcs_path, &self.funcs) {
+            self.msg = e;
+        }
+    }
+
+    /// Functions of the custom gestures (slots NUM_POSES, NUM_POSES + 1, ...).
+    fn extra_funcs(&self) -> Vec<Func> {
+        self.funcs.iter().map(|(_, f)| *f).collect()
+    }
+
+    /// Build the gesture config: built-in functions + custom gesture functions.
+    pub fn config(&self, base: &Settings, dbl_us: i64) -> crate::gesture::GestureConfig {
+        let mut c = base.gesture_config(dbl_us);
+        c.extra_funcs = self.extra_funcs();
+        c
+    }
+
+    /// Plan of the personal model classes. Call again after samples, training
+    /// or gesture functions change.
+    pub fn plan(&self) -> Vec<Option<(usize, f32)>> {
+        make_plan(self)
+    }
+
+    /// Mix the personal model output into the live gesture probabilities.
+    /// `engine_probs` keeps the 11 built-in classes (raised for your own
+    /// versions of them); `extra` gets one value per custom gesture (order of
+    /// `funcs`, the engine's slots NUM_POSES..). `custom_probs` / `top`
+    /// describe the model classes (order of the trained model's names).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend(
+        &self, engine_probs: &mut [f32; NUM_POSES], extra: &mut Vec<f32>,
+        custom_probs: &mut Vec<f32>, custom_top: &mut Option<usize>,
+        plan: &[Option<(usize, f32)>], feat: &crate::features::FeatureVector,
+    ) {
+        let Some(m) = &self.model else {
+            extra.clear();
+            custom_probs.clear();
+            *custom_top = None;
+            return;
+        };
+        let p = m.predict(feat);
+        let mut all: Vec<f32> = Vec::with_capacity(NUM_POSES + self.funcs.len());
+        all.extend_from_slice(engine_probs);
+        all.resize(NUM_POSES + self.funcs.len(), 0.0);
+        let mut cst: Vec<f32> = Vec::new();
+        custom::blend(&mut all, NUM_POSES, &p, plan, &mut cst);
+        engine_probs.copy_from_slice(&all[..NUM_POSES]);
+        extra.clear();
+        extra.extend_from_slice(&all[NUM_POSES..]);
+        *custom_probs = p.clone();
+        *custom_top = match m.best(&p) {
+            Some((ci, cf)) if cf >= custom::ACTIVE_CONF => Some(ci),
+            _ => None,
+        };
+    }
+
+    pub fn samples(&self) -> &[Sample] {
+        &self.samples
+    }
+    pub fn model(&self) -> Option<&PersonalModel> {
+        self.model.as_ref()
+    }
+    pub fn funcs(&self) -> &[(String, Func)] {
+        &self.funcs
+    }
+    pub fn msg(&self) -> &str {
+        &self.msg
+    }
+
+    /// Run one trainer command. `live` is the current hand (world landmarks,
+    /// frame, image landmarks) for saving a sample.
+    pub fn handle(&mut self, cmd: CustomCmd, draft: &mut String, live: Option<(&Landmarks, &Frame, &Landmarks)>) {
+        match cmd {
+            CustomCmd::Add(given) => {
+                let raw = given.unwrap_or_else(|| draft.clone());
+                let name = custom::clean_name(&raw);
+                if name.is_empty() {
+                    self.msg = "Type a gesture name first (for example PEACE or OPEN HAND).".into();
+                } else if !self.samples.iter().any(|s| s.name == name)
+                    && custom::names_of(&self.samples).len() >= custom::MAX_GESTURES + NUM_POSES
+                {
+                    self.msg = format!("Too many gesture names (max {}).", custom::MAX_GESTURES + NUM_POSES);
+                } else if let Some((world, frame, image)) = live {
+                    if let Some(sm) = custom::sample_of(&name, world, frame, image) {
+                        let n = self.samples.iter().filter(|s| s.name == name).count() + 1;
+                        self.samples.push(sm);
+                        if builtin_index(&name).is_none() && !self.funcs.iter().any(|(f, _)| f == &name) {
+                            self.funcs.push((name.clone(), Func::Off));
+                        }
+                        self.dirty = true;
+                        self.rebuild_views();
+                        self.save_samples();
+                        self.save_funcs();
+                        self.msg = format!("Saved sample #{n} for '{name}'. Press 'Train' when all gestures have samples.");
+                    }
+                } else {
+                    self.msg = "No hand seen. Show your hand to the camera, then press its key or 'Save sample'.".into();
+                }
+            }
+            CustomCmd::Delete(name, idx) => {
+                let mut seen = 0usize;
+                let mut pos = None;
+                for (i, s) in self.samples.iter().enumerate() {
+                    if s.name == name {
+                        if seen == idx {
+                            pos = Some(i);
+                            break;
+                        }
+                        seen += 1;
+                    }
+                }
+                if let Some(i) = pos {
+                    self.samples.remove(i);
+                    self.dirty = true;
+                    self.rebuild_views();
+                    self.save_samples();
+                    let left = self.samples.iter().filter(|s| s.name == name).count();
+                    self.msg = format!("Deleted 1 sample of '{name}' ({left} left).");
+                }
+            }
+            CustomCmd::DeleteGesture(name) => {
+                let before = self.samples.len();
+                self.samples.retain(|s| s.name != name);
+                self.funcs.retain(|(f, _)| f != &name);
+                self.dirty = true;
+                self.rebuild_views();
+                self.save_samples();
+                self.save_funcs();
+                self.msg = format!("Deleted '{name}' ({} samples removed).", before - self.samples.len());
+            }
+            CustomCmd::ClearAll => {
+                self.samples.clear();
+                self.dirty = true;
+                self.rebuild_views();
+                self.save_samples();
+                self.msg = "All samples deleted. The trained model stays until you press 'Train'.".into();
+            }
+            CustomCmd::Train => {
+                if let Err(e) = custom::save_samples(&self.samples_path, &self.samples) {
+                    self.msg = e;
+                    return;
+                }
+                match PersonalModel::train(&self.samples) {
+                    Ok(m) => {
+                        self.msg = match m.save(&self.model_path) {
+                            Ok(()) => format!("{} - saved.", m.summary()),
+                            Err(e) => e,
+                        };
+                        self.model = Some(m);
+                        self.dirty = false;
+                    }
+                    Err(e) => self.msg = format!("Train: {e}"),
+                }
+            }
+            CustomCmd::SetFunc(name, f) => {
+                if let Some(slot) = builtin_index(&name) {
+                    self.msg = format!(
+                        "'{name}' is a built-in gesture: its function is changed on the Gestures tab (slot {}).",
+                        slot + 1
+                    );
+                    return;
+                }
+                custom::set_func(&mut self.funcs, &name, f);
+                self.save_funcs();
+                self.msg = format!("'{name}' now runs: {}", f.name());
+            }
+            CustomCmd::Untrain => {
+                let _ = std::fs::remove_file(&self.model_path);
+                self.model = None;
+                self.add_retrain = false;
+                self.msg = "Personal model removed. Saved samples are kept.".into();
+            }
+        }
+    }
+}
+
+/// Copy the personal gesture state into the snapshot the GUI reads.
+#[cfg(windows)]
 fn fill_custom(
-    s: &mut Snapshot, model: &Option<CustomModel>, samples: &[Sample], msg: &str,
-    probs: &[f32], top: Option<usize>,
+    s: &mut Snapshot, t: &Trainer, slot: Option<usize>, probs: &[f32], top: Option<usize>,
 ) {
-    let names: Vec<String> = model.as_ref().map(|m| m.names.clone()).unwrap_or_default();
-    s.custom_counts = custom::counts(samples, &names);
-    s.custom_samples = samples.len();
+    let names = t.names();
+    s.custom_counts = custom::counts(&t.samples, &names);
+    s.custom_samples = t.samples.len();
     s.custom_names = names;
     s.custom_probs = probs.to_vec();
     s.custom_top = top;
-    s.custom_msg = msg.to_string();
+    s.custom_msg = t.msg.clone();
+    s.custom_list = t.funcs.clone();
+    s.slot = slot;
+    let mut all_counts = custom::counts(&t.samples, &builtin_names());
+    all_counts.extend(t.funcs.iter().map(|(n, _)| t.samples.iter().filter(|s| &s.name == n).count()));
+    s.counts = all_counts;
+    s.samples = t.views.clone();
+    s.trained = t.model.is_some() && !t.dirty && !t.add_retrain;
+    s.model_summary = t.model.as_ref().map(|m| m.summary()).unwrap_or_default();
 }
 
-fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -> Result<(), String> {
+#[cfg(windows)]
+fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool, replay: Option<&Path>) -> Result<(), String> {
     set_stage(shared, "Loading AI models...");
 
     let mut tracker = HandTracker::load(
@@ -349,9 +879,18 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         .map_err(|e| format!("Cannot load gesture model: {e}"))?;
     diag::log("worker: hand + gesture models loaded");
 
-    set_stage(shared, &format!("Opening camera #{camera_index}..."));
-    let mut camera = Camera::open(camera_index).map_err(|e| format!("Camera error: {e}"))?;
-    diag::log(&format!("worker: camera #{camera_index} opened {}x{}", camera.width(), camera.height()));
+    let mut camera = match replay {
+        Some(p) => {
+            set_stage(shared, "Opening replay photos...");
+            diag::log(&format!("worker: replay photos from {}", p.display()));
+            CameraSource::Replay(ReplayCam::open(p)?)
+        }
+        None => {
+            set_stage(shared, &format!("Opening camera #{camera_index}..."));
+            CameraSource::Cam(Camera::open(camera_index).map_err(|e| format!("Camera error: {e}"))?)
+        }
+    };
+    diag::log(&format!("worker: camera source opened {}x{} (replay={})", camera.width(), camera.height(), replay.is_some()));
     let screen = win7::virtual_desktop();
     {
         let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,25 +940,23 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
     let mut speed_limited: bool;
     let mut test_mode = false;
     let mut calibrating = false;
+    let mut suspended = false;
     let mut paused_video = false;
     let mut last_action = String::from("none yet");
-    // Custom gestures taught by the user (files next to mausely.ini).
-    let ctxt = path.with_file_name("custom_gestures.txt");
-    let cbin = path.with_file_name("custom_gestures.bin");
-    let mut custom_samples: Vec<Sample> = custom::load_samples(&ctxt);
-    let mut custom_model: Option<CustomModel> = CustomModel::load(&cbin).ok();
-    let mut custom_msg = match &custom_model {
-        Some(m) => format!("Loaded {} custom gesture(s), {} sample(s).", m.names.len(), custom_samples.len()),
-        None => "No custom gestures yet: type a name, press 'Add sample', then 'Train & save'.".to_string(),
-    };
+    // Personal gestures (files next to mausely.ini).
+    let mut trainer = Trainer::open(&path);
+    let mut draft_name = String::new();
+    let mut last_live: Option<(Landmarks, Landmarks)> = None;
+    let mut last_frame: Option<Arc<Frame>> = None;
+    let mut extra_probs: Vec<f32> = Vec::new();
     let mut custom_probs: Vec<f32> = Vec::new();
     let mut custom_top: Option<usize> = None;
-    let mut last_world: Option<Landmarks> = None;
+    let mut planner: Vec<Option<(usize, f32)>> = make_plan(&trainer);
     diag::log(&format!(
-        "worker: custom gestures: {} sample(s), model: {} (files: {}, {})",
-        custom_samples.len(),
-        custom_model.as_ref().map(|m| format!("{} gesture(s)", m.names.len())).unwrap_or_else(|| "none".into()),
-        ctxt.display(), cbin.display()
+        "worker: personal gestures: {} sample(s), model: {}, {} custom name(s) (files: {}, {})",
+        trainer.samples.len(),
+        trainer.model.as_ref().map(|m| m.summary()).unwrap_or_else(|| "none".into()),
+        trainer.funcs.len(), trainer.samples_path.display(), trainer.model_path.display()
     ));
     diag::log(&format!("worker: live loop start (settings {})", path.display()));
 
@@ -430,61 +967,29 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             std::mem::take(&mut *q)
         };
         let had_cmds = !cmds.is_empty();
-        for cmd in cmds {
-            match cmd {
-                CustomCmd::Add(raw) => {
-                    let name = custom::clean_name(&raw);
-                    if name.is_empty() {
-                        custom_msg = "Type a gesture name first.".into();
-                    } else if !custom_samples.iter().any(|s| s.name == name)
-                        && custom::names_of(&custom_samples).len() >= custom::MAX_GESTURES
-                    {
-                        custom_msg = format!("Too many gestures (max {}).", custom::MAX_GESTURES);
-                    } else if let Some(world) = &last_world {
-                        if let Some(sm) = custom::sample_of(&name, world) {
-                            custom_samples.push(sm);
-                            custom_msg = match custom::save_samples(&ctxt, &custom_samples) {
-                                Ok(()) => format!(
-                                    "Sample saved for {} ({} total). Press 'Train & save'.",
-                                    name, custom_samples.len()
-                                ),
-                                Err(e) => e,
-                            };
-                        }
-                    } else {
-                        custom_msg = "No hand seen. Show the hand, then press 'Add sample'.".into();
-                    }
-                }
-                CustomCmd::Undo => {
-                    if custom_samples.pop().is_some() {
-                        let _ = custom::save_samples(&ctxt, &custom_samples);
-                        custom_msg = format!("Last sample removed ({} left).", custom_samples.len());
-                    } else {
-                        custom_msg = "No sample to undo.".into();
-                    }
-                }
-                CustomCmd::Train => match CustomModel::train(&custom_samples) {
-                    Ok(m) => {
-                        custom_msg = match m.save(&cbin) {
-                            Ok(()) => format!(
-                                "Trained {} custom gesture(s) from {} samples. Saved.",
-                                m.names.len(), m.samples
-                            ),
-                            Err(e) => e,
-                        };
-                        custom_model = Some(m);
-                    }
-                    Err(e) => custom_msg = format!("Train: {e}"),
-                },
-                CustomCmd::Clear => {
-                    custom_samples.clear();
-                    let _ = custom::save_samples(&ctxt, &custom_samples);
-                    custom_msg = "All custom samples cleared.".into();
-                }
-            }
-        }
         if had_cmds {
-            diag::log(&format!("worker: custom trainer -> {custom_msg}"));
+            // Save samples from the last frame that had a hand.
+            let live_ref = match (last_live.as_ref(), last_frame.as_ref()) {
+                (Some((im, wm)), Some(f)) => Some((wm, f.as_ref(), im)),
+                _ => None,
+            };
+            let mut saw_add = false;
+            for cmd in cmds {
+                if matches!(cmd, CustomCmd::Add(_)) { saw_add = true; }
+                if matches!(cmd, CustomCmd::Train) && !trainer.samples.is_empty() { trainer.add_retrain = false; }
+                trainer.handle(cmd, &mut draft_name, live_ref);
+            }
+            if saw_add && trainer.model.is_some() && !trainer.samples.is_empty() {
+                // A trained model is in use: retrain right away so the new
+                // sample takes effect (and the samples stay in sync).
+                trainer.add_retrain = true;
+                trainer.handle(CustomCmd::Train, &mut draft_name, None);
+            }
+            custom_probs.clear();
+            custom_top = None;
+            diag::log(&format!("worker: personal trainer -> {}", trainer.msg));
+            planner = make_plan(&trainer);
+            engine.set_config(trainer.config(&cur, dbl_us));
         }
         // New settings from the GUI.
         if let Some(mut ns) = shared.settings.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -497,7 +1002,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             cur = ns;
             tracker.fast_search = cur.fast_search;
             tracker.hand_side = cur.hand_side;
-            engine.set_config(cur.gesture_config(dbl_us));
+            engine.set_config(trainer.config(&cur, dbl_us));
             let (c, b) = cur.smooth_params();
             smooth.set_params(c, b);
             stab.set_params(still_radius_px(&cur));
@@ -538,6 +1043,28 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 win7::inject(&rel);
                 win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
             }
+        }
+        // The Train tab is open: pause control and ignore the fist toggle so
+        // teaching a gesture (even a fist) never starts the real mouse.
+        let want_suspend = shared.suspend.load(Ordering::SeqCst);
+        if want_suspend != suspended {
+            suspended = want_suspend;
+            if suspended {
+                let mut rel: Vec<MouseAction> = Vec::new();
+                engine.set_enabled(false, &mut rel);
+                tap_clicker.cancel(&mut rel);
+                if !test_mode {
+                    win7::inject(&rel);
+                    win7::inject(&[MouseAction::simple(MouseActionType::LeftUp), MouseAction::simple(MouseActionType::RightUp)]);
+                }
+                last_action = "control paused (training tab)".into();
+            } else {
+                last_action = "control ready".into();
+            }
+        }
+        // Toggle commands (button, Ctrl+Alt+M, fist) do nothing while suspended.
+        if suspended {
+            shared.toggle.store(false, Ordering::SeqCst);
         }
         // Pause the camera: release every button, freeze the preview, keep the
         // worker idle until the user resumes.
@@ -580,17 +1107,22 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 s.settings.test_mode = test_mode;
                 s.settings.calibrating = calibrating;
                 s.test_mode = test_mode;
+                s.suspended = suspended;
                 s.cal_hint = shared.cal_hint.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                s.slot = engine.slot();
+                s.custom_list = trainer.funcs.clone();
+                s.trained = trainer.model.is_some() && !trainer.dirty && !trainer.add_retrain;
+                s.model_summary = trainer.model.as_ref().map(|m| m.summary()).unwrap_or_default();
             }
             fill_custom(
-                &mut shared.state.lock().unwrap_or_else(|e| e.into_inner()), &custom_model, &custom_samples, &custom_msg,
+                &mut shared.state.lock().unwrap_or_else(|e| e.into_inner()), &trainer, engine.slot(),
                 &custom_probs, custom_top,
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
             continue;
         }
         // Toggle the button in the GUI: same effect as Ctrl+Alt+M.
-        if shared.toggle.swap(false, Ordering::SeqCst) {
+        if shared.toggle.swap(false, Ordering::SeqCst) && !suspended {
             let mut a: Vec<MouseAction> = Vec::new();
             engine.set_enabled(!engine.enabled(), &mut a);
             if !test_mode {
@@ -648,7 +1180,8 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         let mut raw_target: Option<Vec2> = None;
         custom_probs.clear();
         custom_top = None;
-        last_world = None;
+        last_live = None;
+        last_frame = None;
 
         if let Some(lm) = &hand.lm {
             if hand.valid {
@@ -656,37 +1189,34 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
                 landmarks = Some(lm.image);
                 hand_side = Some(lm.side());
                 handedness = lm.handedness;
-                last_world = Some(lm.world);
+                last_live = Some((lm.image, lm.world));
+                last_frame = Some(frame.clone());
                 let feat = compute_features(&lm.world);
                 model_probs = classifier.classify(&feat);
-                // Custom gestures taught by the user (if a model is loaded).
-                if let Some(m) = &custom_model {
-                    let p = m.predict(&feat);
-                    if let Some((ci, cf)) = m.best(&p) {
-                        if cf >= custom::ACTIVE_CONF {
-                            custom_top = Some(ci);
-                        }
-                    }
-                    custom_probs = p;
-                }
                 if cur.smart_scroll {
                     // Hand geometry keeps the V sign (scroll) apart from pinch middle.
-                    mausely_core::gesture::refine_scroll_pinch(&mut model_probs, &lm.world);
+                    crate::gesture::refine_scroll_pinch(&mut model_probs, &lm.world);
                 }
                 engine_probs[..MODEL_POSES].copy_from_slice(&model_probs);
                 // Extra gestures from hand geometry (thumbs up, rock, ...). They
                 // only take over when the user gave that gesture a function;
                 // otherwise the hand shape stays with the 5 model gestures.
-                let geo = geometric::classify(&lm.world);
-                if let Some((gi, gconf)) = geometric::top(&geo) {
+                let geo_out = geometric::classify(&lm.world);
+                if let Some((gi, gconf)) = geometric::top(&geo_out) {
                     let idx = MODEL_POSES + gi;
-                    if cur.funcs[idx] != Func::Off && gconf >= 0.5 {
+                    if cur.funcs[idx] != Func::Off && gconf >= 0.5 && !suspended {
                         for p in engine_probs[..MODEL_POSES].iter_mut() {
                             *p = (*p * 0.05).min(0.05);
                         }
                         engine_probs[idx] = gconf;
                     }
                 }
+                // Personal model: your own gestures and your own versions of
+                // the built-in ones. Blended with the baseline above.
+                trainer.blend(
+                    &mut engine_probs, &mut extra_probs, &mut custom_probs, &mut custom_top,
+                    &planner, &feat,
+                );
                 index_ratio = geometric::index_ratio(&lm.world);
                 let tip = lm.image[8];
                 let tx = (tip.x / fw).clamp(0.0, 1.0);
@@ -783,6 +1313,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
         let tap_allow = cur.tap_click
             && engine.enabled()
             && !calibrating
+            && !suspended
             && hand_valid
             && (matches!(engine.func(), Some(Func::Move)) || tap_clicker.curled());
         let tap_out = tap_clicker.update(now_us, index_ratio, tap_allow, last_engine_clicked, cursor);
@@ -794,12 +1325,17 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             stab.reset();
             tap_frozen = true;
         }
-        let mut eo = engine.update(&EngineInput {
-            time_us: now_us,
-            hand_present: hand_valid && !calibrating,
-            probs: engine_probs,
-            cursor,
-        });
+        let mut eo = engine.update_with(
+            &EngineInput {
+                time_us: now_us,
+                // While the Train tab is open the gestures are paused: no
+                // clicks, no pointer moves and no fist toggle.
+                hand_present: hand_valid && !calibrating && !suspended,
+                probs: engine_probs,
+                cursor,
+            },
+            &extra_probs,
+        );
         if tap_frozen || tap_clicker.curled() || tap_clicker.dragging() {
             // A held dip is a drag, not a dwell click.
             engine.clear_dwell();
@@ -843,7 +1379,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
 
         // Global Ctrl+Alt+M toggle.
         let down = win7::hotkey_down();
-        if down && !hotkey_was_down {
+        if down && !hotkey_was_down && !suspended {
             let mut a: Vec<MouseAction> = Vec::new();
             engine.set_enabled(!engine.enabled(), &mut a);
             if !test_mode {
@@ -881,6 +1417,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.hand_side = hand_side;
             s.handedness = handedness;
             s.pose = engine.pose();
+            s.slot = engine.slot();
             s.func = engine.func();
             s.control_on = engine.enabled();
             s.paused_video = false;
@@ -895,10 +1432,13 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.settings.test_mode = test_mode;
             s.settings.calibrating = calibrating;
             s.test_mode = test_mode;
+            s.suspended = suspended;
             s.speed_limited = speed_limited;
             s.left_down = engine.left_down();
             s.right_down = engine.right_down();
             s.index_tip = index_tip;
+            s.slot_probs = extra_probs.clone();
+            s.hand_valid = hand_valid;
             s.last_action = last_action.clone();
             s.screen = screen;
             s.width = frame.width;
@@ -907,7 +1447,7 @@ fn session(shared: &Shared, models: &Path, camera_index: usize, console: bool) -
             s.cal_first = *shared.cal_first.lock().unwrap_or_else(|e| e.into_inner());
             s.cal_second = *shared.cal_second.lock().unwrap_or_else(|e| e.into_inner());
             s.cal_hint = shared.cal_hint.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            fill_custom(&mut s, &custom_model, &custom_samples, &custom_msg, &custom_probs, custom_top);
+            fill_custom(&mut s, &trainer, engine.slot(), &custom_probs, custom_top);
         }
 
         if console && last_status.elapsed().as_secs_f64() >= 2.0 {

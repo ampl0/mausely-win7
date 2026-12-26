@@ -333,3 +333,70 @@ fn hand_side_and_beep_settings_round_trip() {
     assert_eq!(HandSide::Either.next(), HandSide::Right);
     assert_eq!(HandSide::from_score(0.2), HandSide::Left);
 }
+
+#[test]
+fn personal_gesture_slot_runs_its_function_and_builtin_boost_works() {
+    use mausely_core::gesture::{EngineInput, Func, GestureConfig, GestureEngine};
+    use mausely_core::mouse::MouseActionType;
+    // Slot 11 = first custom gesture (left click). Personal FIST gets the
+    // "Right click" function through extra slot 4? No: built-in FIST keeps its
+    // own function; the test checks the custom slot and the engine's slot id.
+    let mut funcs = mausely_core::gesture::DEFAULT_FUNCS;
+    funcs[4] = Func::Off; // stop toggle so the test only looks at clicks
+    let cfg = GestureConfig { dwell_click: false, funcs, extra_funcs: vec![Func::LeftClick], ..Default::default() };
+    let mut e = GestureEngine::new();
+    e.set_config(cfg);
+    let mut out = Vec::new();
+    e.set_enabled(true, &mut out);
+    // Open hand (slot 0), then the custom slot 11 with high probability.
+    let mut p = p5([0.97, 0.01, 0.01, 0.005, 0.005]);
+    e.update(&EngineInput { time_us: 0, hand_present: true, probs: p, cursor: Vec2::new(100.0, 50.0) });
+    e.update(&EngineInput { time_us: 33_000, hand_present: true, probs: p, cursor: Vec2::new(110.0, 50.0) });
+    p = p5([0.02, 0.01, 0.01, 0.01, 0.01]);
+    let mut clicked = false;
+    for i in 0..6 {
+        let o = e.update_with(
+            &EngineInput { time_us: 66_000 + i * 33_000, hand_present: true, probs: p, cursor: Vec2::new(110.0, 50.0) },
+            &[0.95],
+        );
+        clicked |= o.actions.iter().any(|a| a.kind == MouseActionType::LeftDown);
+    }
+    assert!(clicked, "custom slot did not left-click");
+    assert_eq!(e.slot(), Some(11));
+    assert_eq!(e.pose(), None, "a personal gesture is not a built-in pose");
+    assert_eq!(e.func(), Some(Func::LeftClick));
+
+    // Shrinking the extra list while the custom slot is active must not panic.
+    e.set_config(GestureConfig { dwell_click: false, funcs, extra_funcs: vec![], ..Default::default() });
+    let o = e.update_with(&EngineInput { time_us: 400_000, hand_present: true, probs: p, cursor: Vec2::new(110.0, 50.0) }, &[]);
+    assert!(o.actions.iter().any(|a| a.kind == MouseActionType::LeftUp), "leaving a click slot must release the button");
+    assert!(e.slot().map(|s| s < NUM_POSES).unwrap_or(true));
+}
+
+#[test]
+fn settings_merge_keeps_user_lines_and_applies_hand_edits() {
+    use mausely_core::settings::Settings;
+    let path = std::env::temp_dir().join("mausely_ini_merge_test.ini");
+    let _ = std::fs::remove_file(&path);
+    let mut s = Settings::default();
+    s.save(&path).unwrap();
+    // The user adds a comment and a key of their own, and changes one value by hand.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replace("speed=6", "speed=9") + "# my note\nmy_key=42\n";
+    std::fs::write(&path, text).unwrap();
+    s.apply_ini(&std::fs::read_to_string(&path).unwrap());
+    assert_eq!(s.speed, 9);
+    s.stability = 4;
+    s.save(&path).unwrap();
+    let back = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(back.contains("stability=4"), "{back}");
+    assert!(back.contains("speed=9"), "{back}");
+    assert!(back.contains("my_key=42"), "{back}");
+    assert!(back.contains("# my note"), "{back}");
+    assert_eq!(back.matches("stability=").count(), 1);
+    // test_mode is never read back from the file.
+    let loaded = Settings::from_ini("test_mode=1\nspeed=3\n");
+    assert!(!loaded.test_mode);
+    assert_eq!(loaded.speed, 3);
+}
