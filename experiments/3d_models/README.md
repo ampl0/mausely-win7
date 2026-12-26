@@ -133,14 +133,61 @@ python lifter/train_lifter.py && python lifter/eval_pipeline.py
 
 - `MODELS.md` — every model named in `mousemodels ideas2.html` checked one
   by one (priority, platform, license, what was tested).
-- `LAB.md` — the test bench: `src/lab/{mobilehand,mano,gesture3d}.rs` +
-  `src/bin/mausely_lab.rs` on this branch. Pure Rust + tract:
-  MobileHand ONNX (5.55 MB) -> 39 params -> MANO joints in Rust -> small 3D
-  gesture rule. Parity on the 3 photos: params diff 0.00046, joints
-  **0.000 mm** max diff; model 26-28 ms, MANO 0.33-0.37 ms per frame.
-  Windows 7 EXEs built (x64 26.3 MB, x86 22.2 MB). Not run on real Windows.
+- `LAB.md` — the test bench: `src/lab/{mobilehand,mano,gesture3d,labcore}.rs`
+  + `src/bin/mausely_lab.rs` on this branch. Pure Rust + tract: MobileHand
+  ONNX (5.55 MB) -> 39 params -> MANO joints in Rust -> 3D gesture rule.
+  Parity on the 3 photos: params diff 0.00046, joints **0.000 mm** max
+  diff; model 26-28 ms, MANO 0.33-0.37 ms per frame. Windows 7 EXEs built
+  (x64 26.3 MB, x86 22.2 MB). Not run on real Windows.
 - Gestures (round 4): the old MLP was trained on MediaPipe landmarks and
   gave wrong names on MobileHand joints (fist -> THREE, pointing -> SCROLL,
   victory -> OPEN HAND). The lab now uses `src/lab/gesture3d.rs` and the 3
   test photos give FIST / OPEN HAND / SCROLL again. Rule is not trained on a
   dataset yet.
+- Round 5 (v1.1, answers the user report "points are not right, no 3D
+  mesh"):
+  - the lab draws the full MANO wireframe mesh (778 points, 1538 triangles)
+    under the skeleton; `mano_right.bin` is now MNH2 (adds the faces);
+  - the crop is larger and follows the hand better (`labcore::hand_crop`:
+    centre = mean of keypoints 0..6 + 0.5 x palm length toward p2, side =
+    3.6 x palm length). RTMPose 2D points as the reference: mean error
+    25.7 / 24.5 / 18.2 px on fist / pointing / victory, right gesture on
+    all 3;
+  - `mausely-train.exe` (`src/bin/mausely_train.rs`): keys 1..9,0,- save
+    samples in the palm frame (`features3d.rs`, 63 numbers), T trains a
+    linear softmax (`learner.rs`) and writes `gesture_model.bin`;
+    `mausely-lab` uses it when present (`--gestures FILE` also works).
+    Host test `examples/lab_learn.rs`: loss 0.093, FIST 99%, OPEN HAND 86%,
+    SCROLL 86% on 7 samples from the 3 photos.
+  - 4 EXEs built (lab and train, x64 and x86). Not run on real Windows.
+  - Zips: 64-bit (models included), 32-bit (models included), 64-bit
+    without the two big models (`mobilehand_net.onnx`, `mano_right.bin`).
+
+## Round 6 (v1.2): lab points from the MediaPipe landmark model + fitted mesh
+
+The v1.1 lab was reported broken on a real PC ("hand not found, mesh floats
+in the air"). Cause: MobileHand was fed a huge palm crop (3.6 x palm length)
+and its own 2D points were used, instead of the tight crop it was trained
+with and good 2D points. Now:
+
+- 21 points + hand side: `HandTracker` (palm detector + MediaPipe hand
+  landmark model, ROI tracking) — the main app's models. Good on all 3 test
+  photos and on 40 of 60 real web photos; was 1 of 15 video frames with the
+  palm box alone.
+- MobileHand crop: box of the 21 points + 0.25 margin; left hand mirrored.
+- Mesh: 778 MANO vertices moved by the similarity fit of the model's 2D
+  points onto the 21 points. Residual on the 3 test photos 0.17 palm
+  (about 15 mm mean) against 0.23 palm raw; gestures FIST / OPEN HAND /
+  SCROLL.
+- Gestures: main app classifier (world landmarks) + geometric signs; the
+  old `gesture3d.rs` rule is no longer used.
+- `mausely-train.exe` uses the same points/crop; `gesture_model.bin` still
+  overrides all 11 names in the lab.
+- Checked `svenflow/micro-handpose`: WebGPU browser port of MediaPipe Hands
+  (same model family, weights from MediaPipe). No CPU path, no Windows 7 —
+  not used. See `MODELS.md` row 1b.
+- Zips: `mausely-lab-1.2-64bit.zip`, `mausely-lab-1.2-32bit.zip`,
+  `mausely-lab-1.2-nomodel-64bit.zip` (both model zips now include
+  `models/handpose_estimation_mediapipe_2023feb.onnx`).
+- Not done: custom gesture training in the main app (main branch); only
+  `mausely-lab.exe` has it.

@@ -1,10 +1,12 @@
-//! MANO hand model joints in pure Rust (linear blend skinning only).
+//! MANO hand model in pure Rust (linear blend skinning only).
 //!
 //! Reads `mano_right.bin` (exported from MANO_RIGHT.pkl by
 //! experiments/3d_models/mobilehand/export_lab_data.py). Given the 39 numbers
 //! that MobileHand predicts (scale, tx, ty, rvec, beta[10], ang[23]) it
 //! returns the 21 joints in millimetres (MANO units * 1000), in the same
-//! layout as MobileHand's PyTorch code. No torch, no Python, no DLL.
+//! layout as MobileHand's PyTorch code, and the 778 mesh vertices in
+//! millimetres for the wireframe. Faces (MNH2 files) are the MANO triangles.
+//! No torch, no Python, no DLL.
 
 use std::path::Path;
 
@@ -18,6 +20,7 @@ pub struct Mano {
     z: Vec<f32>,    // 23 * 45
     ft: [usize; 5], // fingertip vertex ids
     remap: [usize; 21],
+    faces: Vec<[u32; 3]>, // 1538 triangles (empty in old MNH1 files)
 }
 
 const NV: usize = 778;
@@ -33,9 +36,10 @@ fn i32le(b: &[u8], o: usize) -> i32 {
 impl Mano {
     pub fn load(path: &Path) -> Result<Mano, String> {
         let b = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if b.len() < 4 + 28 || &b[..4] != b"MNH1" {
+        if b.len() < 4 + 28 || (&b[..4] != b"MNH1" && &b[..4] != b"MNH2") {
             return Err("bad mano_right.bin (run export_lab_data.py)".into());
         }
+        let with_faces = &b[..4] == b"MNH2";
         let hdr: Vec<usize> = (0..7).map(|i| i32le(&b, 4 + i * 4) as usize).collect();
         if hdr != [NV, NJ, 10, 16, 135, 23, 45] {
             return Err(format!("unexpected mano header {hdr:?}"));
@@ -69,7 +73,31 @@ impl Mano {
         for (i, item) in remap.iter_mut().enumerate() {
             *item = i32le(&b, *o + i * 4).max(0) as usize;
         }
-        Ok(Mano { v, s, p, j, w, k, z, ft, remap })
+        *o += 21 * 4;
+        let mut faces = Vec::new();
+        if with_faces && *o + 4 <= b.len() {
+            let nf = i32le(&b, *o) as usize;
+            *o += 4;
+            if nf > 0 && *o + nf * 12 <= b.len() {
+                faces.reserve(nf);
+                for i in 0..nf {
+                    let f = [
+                        i32le(&b, *o + i * 12).max(0) as u32,
+                        i32le(&b, *o + i * 12 + 4).max(0) as u32,
+                        i32le(&b, *o + i * 12 + 8).max(0) as u32,
+                    ];
+                    if f[0] < NV as u32 && f[1] < NV as u32 && f[2] < NV as u32 {
+                        faces.push(f);
+                    }
+                }
+            }
+        }
+        Ok(Mano { v, s, p, j, w, k, z, ft, remap, faces })
+    }
+
+    /// MANO mesh triangles (1538 for the right hand; empty in MNH1 files).
+    pub fn faces(&self) -> &[[u32; 3]] {
+        &self.faces
     }
 
     /// Rotation matrix (row-major) from an axis-angle vector, same epsilon
@@ -101,6 +129,17 @@ impl Mano {
     /// (scale, tx, ty, global rvec, beta 10, angles 23). Unshifted: the middle
     /// knuckle (joint 9) is not subtracted here.
     pub fn joints(&self, params: &[f32; 39]) -> [[f32; 3]; 21] {
+        self.solve(params).0
+    }
+
+    /// 778 mesh vertices in millimetres, same LBS as `joints`.
+    #[allow(dead_code)]
+    pub fn vertices(&self, params: &[f32; 39]) -> Vec<[f32; 3]> {
+        self.solve(params).1
+    }
+
+    /// Both at once (one LBS pass).
+    pub fn solve(&self, params: &[f32; 39]) -> ([[f32; 3]; 21], Vec<[f32; 3]>) {
         let rvec = [params[3], params[4], params[5]];
         let beta = &params[6..16];
         let ang = &params[16..39];
@@ -235,7 +274,11 @@ impl Mano {
             let p = jall[ri.min(20)];
             out[i] = [p[0] * 1000.0, p[1] * 1000.0, p[2] * 1000.0];
         }
-        out
+        let mut vout = Vec::with_capacity(NV);
+        for i in 0..NV {
+            vout.push([verts[i * 3] * 1000.0, verts[i * 3 + 1] * 1000.0, verts[i * 3 + 2] * 1000.0]);
+        }
+        (out, vout)
     }
 }
 
@@ -249,8 +292,11 @@ fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     o
 }
 
-/// 2D keypoints on the 224x224 crop: joint xy * scale + translation
-/// (MobileHand's weak perspective projection). Use the unshifted joints.
+/// 2D keypoints on the 224x224 crop (MobileHand `keypt` in compute_results):
+///   keypt = joint_image.xy * scale + trans
+/// where `joint_image` is the MANO joint (mm) and NOT shifted to joint 9.
+/// For freihand (`stb_dataset = false`) the root midpoint rule does not run,
+/// so `joints_mm` is used as returned by `Mano::joints`.
 pub fn keypoints_2d(joints_mm: &[[f32; 3]; 21], params: &[f32; 39]) -> [[f32; 2]; 21] {
     let (s, tx, ty) = (params[0], params[1], params[2]);
     let mut k = [[0.0f32; 2]; 21];
@@ -260,6 +306,7 @@ pub fn keypoints_2d(joints_mm: &[[f32; 3]; 21], params: &[f32; 39]) -> [[f32; 2]
     k
 }
 
+#[allow(dead_code)]
 /// Shift joints so the middle knuckle (joint 9) is the origin (as MobileHand does).
 pub fn shift_to_knuckle(joints_mm: &[[f32; 3]; 21]) -> [[f32; 3]; 21] {
     let c = joints_mm[9];

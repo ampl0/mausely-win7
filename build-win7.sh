@@ -29,6 +29,8 @@ cp target/x86_64-win7-windows-gnu/release/mausely.exe release/mausely-x86_64-win
 cp target/i686-win7-windows-gnu/release/mausely.exe release/mausely-i686-win7.exe
 cp target/x86_64-win7-windows-gnu/release/mausely-lab.exe release/mausely-lab-x86_64-win7.exe
 cp target/i686-win7-windows-gnu/release/mausely-lab.exe release/mausely-lab-i686-win7.exe
+cp target/x86_64-win7-windows-gnu/release/mausely-train.exe release/mausely-train-x86_64-win7.exe
+cp target/i686-win7-windows-gnu/release/mausely-train.exe release/mausely-train-i686-win7.exe
 rm -rf release/models
 cp -r models release/models
 echo "built: release/mausely-x86_64-win7.exe release/mausely-i686-win7.exe release/models"

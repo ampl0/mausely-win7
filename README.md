@@ -232,6 +232,12 @@ Verified on Linux:
   `experiments/3d_models/README.md` on that branch. These models are not in
   the EXE: RTMPose is 2D only, and WiLoR needs ~2 GB of Python/PyTorch and
   about 5 s per frame on CPU.
+- Lab v1.2 (experimental branch, separate EXEs `mausely-lab.exe` and
+  `mausely-train.exe`, 64-bit and 32-bit): 21 hand points from the MediaPipe
+  hand landmark model (same as the main app), MobileHand 3D -> MANO mesh
+  wireframe (778 points) fitted onto those points, and the gesture trainer.
+  The main app (`mausely.exe`, main branch) has no custom gesture trainer.
+  GUI not run on real Windows yet; see `experiments/3d_models/LAB.md`.
 - Faster model check: the MediaPipe "hand_landmark_lite" ONNX from GitHub
   (Daming-TF/Mediapipe-hands) is the same 1.01M-parameter network with NCHW
   input (6.6 ms vs 7.4 ms in onnxruntime, same accuracy family), so it is not

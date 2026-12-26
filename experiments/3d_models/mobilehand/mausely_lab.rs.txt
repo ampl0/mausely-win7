@@ -1,16 +1,23 @@
 //! mausely-lab — small test GUI for light, non-MediaPipe 3D hand models.
 //!
 //! Pipeline in this EXE (all pure Rust, no Python, no DLL):
-//!   camera / photo -> hand box (MediaPipe palm detector, box only)
-//!   -> 224x224 crop -> MobileHand ONNX (tract) -> 39 MANO params
-//!   -> MANO joints in Rust (src/lab/mano.rs) -> 21 3D joints (mm)
-//!   -> skeleton + gesture list in the window.
+//!   camera / photo -> MediaPipe palm detector + hand landmark model (tract)
+//!   -> 21 accurate 2D hand points (the same model as the main mausely app)
+//!   -> tight 224x224 crop around those 21 points (left hand: mirrored crop)
+//!   -> MobileHand ONNX (tract) -> 39 MANO params
+//!   -> MANO joints + 778 mesh vertices in Rust (src/lab/mano.rs)
+//!   -> the mesh is fitted (scale + rotation + shift) onto the 21 points,
+//!      so it sits on the real hand instead of floating in the air
+//!   -> gestures: the main app classifier on the landmark model's world
+//!      points (5 classes) + 6 geometric signs, or `gesture_model.bin`
+//!      from mausely-train when one is present.
 //!
 //! Not in the main app: this is a test bench for the experimental branch
 //! `experimental/3d-non-mediapipe`.
 //!
 //! Needs next to the EXE (or given with flags):
-//!   models\palm_detection_mediapipe_2023feb.onnx   (hand box only)
+//!   models\palm_detection_mediapipe_2023feb.onnx   (hand box)
+//!   models\handpose_estimation_mediapipe_2023feb.onnx (21 hand points)
 //!   mobilehand_net.onnx    (exported by experiments/.../run_mobilehand.py)
 //!   mano_right.bin         (exported by experiments/.../export_lab_data.py)
 //!
@@ -38,8 +45,14 @@ mod mano;
 #[path = "../lab/mobilehand.rs"]
 mod mobilehand;
 #[cfg(windows)]
-#[path = "../lab/gesture3d.rs"]
-mod gesture3d;
+#[path = "../lab/features3d.rs"]
+mod features3d;
+#[cfg(windows)]
+#[path = "../lab/learner.rs"]
+mod learner;
+#[cfg(windows)]
+#[path = "../lab/labcore.rs"]
+mod labcore;
 
 #[cfg(windows)]
 mod lab {
@@ -48,10 +61,15 @@ mod lab {
     use std::time::Instant;
 
     use mausely_core::camera::Camera;
-    use mausely_core::gesture::{NUM_POSES, POSE_NAMES};
-    use mausely_core::vision::{load_jpeg, Frame, PalmDetector};
+    use mausely_core::classifier::GestureClassifier;
+    use mausely_core::features::compute_features;
+    use mausely_core::geometric;
+    use mausely_core::gesture::{refine_scroll_pinch, MODEL_POSES, NUM_POSES, POSE_NAMES};
+    use mausely_core::vision::{load_jpeg, Frame, HandTracker, TrackerTimes};
 
-    use crate::gesture3d;
+    use crate::features3d;
+    use crate::labcore;
+    use crate::learner::Softmax;
     use crate::mano::{self, Mano};
     use crate::mobilehand::MobileHand;
 
@@ -178,6 +196,7 @@ mod lab {
     const C_RED: u32 = rgb(214, 72, 58);
     const C_AMBER: u32 = rgb(240, 170, 50);
     const C_BOX: u32 = rgb(255, 214, 64);
+    const C_MESH: u32 = rgb(118, 148, 196);
 
     const WIN_W: i32 = 980;
     const WIN_H: i32 = 640;
@@ -195,7 +214,8 @@ mod lab {
     struct State {
         model: MobileHand,
         mano: Mano,
-        palm: PalmDetector,
+        tracker: HandTracker,
+        classifier: GestureClassifier,
         camera: Option<Camera>,
         photo: Option<Frame>,
         pub_err: Option<String>,
@@ -204,11 +224,14 @@ mod lab {
         mano_ms: f32,
         total_ms: f32,
         palm_mm: f32,
+        handed: f32, // landmark model handedness: above 0.5 = right hand
         probs: [f32; NUM_POSES],
         pose_index: Option<usize>,
         hand: bool,
         crop: Option<(f32, f32, f32)>, // x0, y0, side in source pixels
         kp: [[f32; 2]; 21],
+        mesh: Vec<[f32; 2]>, // 778 mesh vertices in source pixels
+        learned: Option<Softmax>, // gesture_model.bin (from mausely-train)
         last: Instant,
     }
 
@@ -253,79 +276,86 @@ mod lab {
         }
 
         fn process_inner(&mut self, frame: &Frame) -> Result<(), String> {
-            let fw = frame.width.max(1);
-            let fh = frame.height.max(1);
-            // 1. Hand box (palm detector is used only to find the box).
-            let dets = self.palm.detect(frame, 0.5, 0.3);
-            let Some(d) = dets.first().cloned() else {
+            let fw = frame.width.max(1) as f32;
+            // 1. 21 accurate hand points: MediaPipe palm detector + hand
+            // landmark model with ROI tracking (same models as the main app).
+            let mut times = TrackerTimes::default();
+            let trk = self.tracker.process(frame, &mut times);
+            let Some(lm) = trk.lm.as_ref().filter(|_| trk.valid) else {
                 self.hand = false;
                 self.crop = None;
+                self.mesh.clear();
                 self.probs = [0.0; NUM_POSES];
                 self.pose_index = None;
                 return Ok(());
             };
-            let (w, h) = ((d.x2 - d.x1).abs(), (d.y2 - d.y1).abs());
-            let (cx, cy) = ((d.x1 + d.x2) * 0.5, (d.y1 + d.y2) * 0.5);
-            let mut side = w.max(h) * 1.9;
-            side = side.max(32.0).min(fh as f32).min(fw as f32);
-            let x0 = (cx - side * 0.5).clamp(0.0, (fw as f32 - side).max(0.0));
-            let y0 = (cy - side * 0.5).clamp(0.0, (fh as f32 - side).max(0.0));
-            self.crop = Some((x0, y0, side));
-            // 2. 224x224 RGB crop (bilinear), channel first, /255.
-            const S: usize = 224;
-            let mut chw = vec![0.0f32; 3 * S * S];
-            let inv = side / S as f32;
-            for v in 0..S {
-                let sy = y0 + (v as f32 + 0.5) * inv - 0.5;
-                let y_a = sy.floor() as i32;
-                let fy = sy - y_a as f32;
-                for u in 0..S {
-                    let sx = x0 + (u as f32 + 0.5) * inv - 0.5;
-                    let x_a = sx.floor() as i32;
-                    let fx = sx - x_a as f32;
-                    let mut acc = [0.0f32; 3];
-                    for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
-                        for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
-                            let px = (x_a + dx).clamp(0, fw - 1) as usize;
-                            let py = (y_a + dy).clamp(0, fh - 1) as usize;
-                            let p = (py * fw as usize + px) * 4;
-                            let wgt = wx * wy;
-                            if p + 2 < frame.bgra.len() {
-                                acc[0] += wgt * frame.bgra[p + 2] as f32;
-                                acc[1] += wgt * frame.bgra[p + 1] as f32;
-                                acc[2] += wgt * frame.bgra[p] as f32;
-                            }
-                        }
+            let mp = labcore::points_2d(lm);
+            self.kp = mp;
+            self.handed = lm.handedness;
+            // 2. Gestures from the landmark model's world points: the 5
+            // classes of the main app classifier + 6 geometric signs.
+            let mut probs = [0.0f32; NUM_POSES];
+            let mut model_probs = self.classifier.classify(&compute_features(&lm.world));
+            refine_scroll_pinch(&mut model_probs, &lm.world);
+            probs[..MODEL_POSES].copy_from_slice(&model_probs);
+            if let Some((gi, gconf)) = geometric::top(&geometric::classify(&lm.world)) {
+                if gconf >= 0.5 {
+                    for p in probs[..MODEL_POSES].iter_mut() {
+                        *p = (*p * 0.05).min(0.05);
                     }
-                    let o = v * S + u;
-                    chw[o] = acc[0] / 255.0;
-                    chw[S * S + o] = acc[1] / 255.0;
-                    chw[2 * S * S + o] = acc[2] / 255.0;
+                    probs[MODEL_POSES + gi] = gconf;
                 }
             }
-            // 3. MobileHand ONNX -> 39 params.
+            // 3. Tight 224x224 crop around the 21 points (MobileHand's training
+            // crop). A left hand is cut from the mirrored picture, because
+            // MobileHand knows right hands only.
+            let right = lm.handedness >= 0.5;
+            let flip = !right;
+            let crop_pts = if flip { labcore::mirror_points(&mp, fw) } else { mp };
+            let (x0, y0, side) = labcore::crop_from_points(&crop_pts, 0.25);
+            self.crop = Some((x0, y0, side));
+            let chw = labcore::crop_chw_mode(frame, x0, y0, side, flip);
+            // 4. MobileHand ONNX -> 39 params.
             let tm = Instant::now();
             let params = self.model.run(&chw)?;
             self.model_ms = tm.elapsed().as_secs_f64() as f32 * 1000.0;
-            // 4. MANO joints in Rust.
+            // 5. MANO joints + mesh vertices in Rust (one LBS pass).
             let tj = Instant::now();
-            let joints = self.mano.joints(&params);
+            let (joints, verts) = self.mano.solve(&params);
             self.mano_ms = tj.elapsed().as_secs_f64() as f32 * 1000.0;
             self.palm_mm = mano::palm_mm(&joints);
-            // 5. 2D keypoints on the crop -> source pixels.
+            // 6. Model 2D points in picture pixels, then a similarity fit
+            // (scale + rotation + shift) onto the 21 accurate points. The
+            // same transform moves the 778 mesh vertices, so the mesh is
+            // glued to the real hand.
             let kp224 = mano::keypoints_2d(&joints, &params);
+            let mut k_model = [[0.0f32; 2]; 21];
             for i in 0..21 {
-                self.kp[i] = [
-                    x0 + kp224[i][0] / S as f32 * side,
-                    y0 + kp224[i][1] / S as f32 * side,
-                ];
+                k_model[i] = labcore::to_image((x0, y0, side), kp224[i][0], kp224[i][1], fw, flip);
             }
-            // 6. Gestures: own small 3D rule for MobileHand joints (the main
-            // app's gesture MLP was trained on MediaPipe landmarks and gives
-            // wrong names on these joints).
-            let (probs, best) = gesture3d::classify(&joints);
+            let sim = labcore::fit_similarity(&k_model, &mp);
+            let (sc, tx, ty) = (params[0], params[1], params[2]);
+            self.mesh.clear();
+            self.mesh.reserve(verts.len());
+            for v in &verts {
+                let p = labcore::to_image((x0, y0, side), v[0] * sc + tx, v[1] * sc + ty, fw, flip);
+                self.mesh.push(labcore::apply_sim(sim, p));
+            }
+            // 7. A gesture model learned with mausely-train (gesture_model.bin)
+            // takes over when it exists and names the hand well.
+            if let Some(m) = self.learned.as_ref() {
+                if let Some(f) = features3d::features(&joints) {
+                    let p = m.predict(&f);
+                    let mut arr = [0.0f32; NUM_POSES];
+                    for (i, v) in p.iter().enumerate().take(NUM_POSES) {
+                        arr[i] = *v;
+                    }
+                    probs = arr;
+                }
+            }
+            let best = (0..NUM_POSES).max_by(|&a, &b| probs[a].partial_cmp(&probs[b]).unwrap_or(std::cmp::Ordering::Equal));
             self.probs = probs;
-            self.pose_index = best;
+            self.pose_index = best.filter(|&i| probs[i] > 0.05);
             self.hand = true;
             Ok(())
         }
@@ -401,6 +431,24 @@ mod lab {
                 DeleteObject(pen);
             }
             if st.hand {
+                // Mesh wireframe: all MANO triangles (thin, grey-blue), under
+                // the skeleton. Needs faces from mano_right.bin (MNH2).
+                let faces = st.mano.faces();
+                if !faces.is_empty() && st.mesh.len() == 778 {
+                    let pen = CreatePen(PS_SOLID, 1, C_MESH);
+                    let op = SelectObject(mem, pen);
+                    for t in faces {
+                        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                        for (i, j) in [(a, b), (b, c), (c, a)] {
+                            let (x1, y1) = map(st.mesh[i][0], st.mesh[i][1]);
+                            let (x2, y2) = map(st.mesh[j][0], st.mesh[j][1]);
+                            MoveToEx(mem, x1, y1, std::ptr::null_mut());
+                            LineTo(mem, x2, y2);
+                        }
+                    }
+                    SelectObject(mem, op);
+                    DeleteObject(pen);
+                }
                 let pen = CreatePen(PS_SOLID, 2, C_ACCENT);
                 let op = SelectObject(mem, pen);
                 for &(a, b) in BONES.iter() {
@@ -439,16 +487,22 @@ mod lab {
             text(mem, f, px, *y, s, color);
             *y += 24;
         };
-        line("MODEL: MobileHand (non-MediaPipe)", C_ACCENT, fonts.bold, &mut y);
-        line("MobileNetV3 + 3-step regressor -> MANO", C_MUTED, fonts.tiny, &mut y);
-        line("ONNX 224x224 (5.5 MB) on tract, pure Rust", C_MUTED, fonts.tiny, &mut y);
-        line("MANO joints in Rust: 21 joints, 3D in mm", C_MUTED, fonts.tiny, &mut y);
+        line("MODEL: MediaPipe points + MobileHand 3D", C_ACCENT, fonts.bold, &mut y);
+        line("21 points: MediaPipe hand landmark model", C_MUTED, fonts.tiny, &mut y);
+        line("3D mesh: MobileHand 224x224 ONNX -> MANO", C_MUTED, fonts.tiny, &mut y);
+        line("Mesh fitted onto the 21 points (on the hand)", C_MUTED, fonts.tiny, &mut y);
         y += 8;
         line(&format!("fps: {:.1}", st.fps), C_TEXT, fonts.small, &mut y);
         line(&format!("model: {:.1} ms   MANO: {:.2} ms", st.model_ms, st.mano_ms), C_TEXT, fonts.small, &mut y);
         line(&format!("frame total: {:.1} ms", st.total_ms), C_TEXT, fonts.small, &mut y);
+        if st.learned.is_some() {
+            line("gestures: YOUR trained model (gesture_model.bin)", C_ACCENT, fonts.tiny, &mut y);
+        } else {
+            line("gestures: main app classifier + geometric signs", C_MUTED, fonts.tiny, &mut y);
+        }
         if st.hand {
-            line(&format!("hand: found   palm: {:.1} mm", st.palm_mm), C_GREEN, fonts.small, &mut y);
+            let side = if st.handed >= 0.5 { "right" } else { "left (mirrored)" };
+            line(&format!("hand: {}   palm: {:.1} mm", side, st.palm_mm), C_GREEN, fonts.small, &mut y);
         } else {
             line("hand: not found (show your hand)", C_AMBER, fonts.small, &mut y);
         }
@@ -456,7 +510,7 @@ mod lab {
             line(&format!("error: {e}"), C_RED, fonts.tiny, &mut y);
         }
         y += 8;
-        line("GESTURES (3D rule on MobileHand joints):", C_ACCENT, fonts.bold, &mut y);
+        line("GESTURES:", C_ACCENT, fonts.bold, &mut y);
         for i in 0..NUM_POSES {
             let p = if st.hand { st.probs[i].clamp(0.0, 1.0) } else { 0.0 };
             let active = st.hand && st.pose_index == Some(i);
@@ -473,7 +527,8 @@ mod lab {
             }
             y += 22;
         }
-        text(mem, fonts.tiny, px, WIN_H - 36, "Box from MediaPipe palm detector only.", C_MUTED);
+        text(mem, fonts.tiny, px, WIN_H - 52, "Blue lines: MANO hand mesh (778 points), fitted.", C_MUTED);
+        text(mem, fonts.tiny, px, WIN_H - 36, "Green: 21 hand points from the landmark model.", C_MUTED);
         text(mem, fonts.tiny, px, WIN_H - 20, "ESC or close button quits.", C_MUTED);
 
         BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
@@ -490,6 +545,7 @@ mod lab {
         let mut image: Option<String> = None;
         let mut models = PathBuf::from("models");
         let mut data = PathBuf::from(".");
+        let mut gestures: Option<PathBuf> = None;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -497,13 +553,19 @@ mod lab {
                 "--image" => { image = args.get(i + 1).cloned(); i += 2; }
                 "--models" => { models = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default()); i += 2; }
                 "--data" => { data = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default()); i += 2; }
+                "--gestures" => { gestures = Some(PathBuf::from(args.get(i + 1).cloned().unwrap_or_default())); i += 2; }
                 _ => { i += 1; }
             }
         }
-        let palm = match PalmDetector::load(&models.join("palm_detection_mediapipe_2023feb.onnx")) {
-            Ok(p) => p,
-            Err(e) => { eprintln!("palm model: {e}"); std::process::exit(1); }
+        let tracker = match HandTracker::load(
+            &models.join("palm_detection_mediapipe_2023feb.onnx"),
+            &models.join("handpose_estimation_mediapipe_2023feb.onnx"),
+        ) {
+            Ok(t) => t,
+            Err(e) => { eprintln!("hand models: {e}"); std::process::exit(1); }
         };
+        let classifier = GestureClassifier::load(&models.join("gesture_mlp.onnx"))
+            .unwrap_or_else(|e| { eprintln!("gesture classifier: {e}"); std::process::exit(1); });
         let model = match MobileHand::load(&data.join("mobilehand_net.onnx")) {
             Ok(m) => m,
             Err(e) => { eprintln!("MobileHand: {e}"); std::process::exit(1); }
@@ -511,6 +573,17 @@ mod lab {
         let mano = match Mano::load(&data.join("mano_right.bin")) {
             Ok(m) => m,
             Err(e) => { eprintln!("MANO: {e}"); std::process::exit(1); }
+        };
+        // Learned gesture model from mausely-train (optional): --gestures FILE,
+        // else gesture_model.bin next to the data folder/current folder.
+        let gpath = gestures.clone().unwrap_or_else(|| data.join("gesture_model.bin"));
+        let gesture_model = if gpath.is_file() {
+            match Softmax::load(&gpath) {
+                Ok(m) => Some(m),
+                Err(e) => { eprintln!("gestures: {e}"); None }
+            }
+        } else {
+            None
         };
         let camera = if image.is_none() {
             match Camera::open(camera_index) {
@@ -521,9 +594,11 @@ mod lab {
             None
         };
         let mut st = Box::new(State {
-            model, mano, palm, camera, photo: None, pub_err: None, fps: 0.0, model_ms: 0.0,
-            mano_ms: 0.0, total_ms: 0.0, palm_mm: 0.0, probs: [0.0; NUM_POSES], pose_index: None,
-            hand: false, crop: None, kp: [[0.0; 2]; 21], last: Instant::now(),
+            model, mano, tracker, classifier, camera, photo: None, pub_err: None, fps: 0.0,
+            model_ms: 0.0, mano_ms: 0.0, total_ms: 0.0, palm_mm: 0.0, handed: 0.5,
+            probs: [0.0; NUM_POSES], pose_index: None,
+            hand: false, crop: None, kp: [[0.0; 2]; 21], mesh: Vec::new(),
+            learned: gesture_model, last: Instant::now(),
         });
         if let Some(p) = &image {
             match load_jpeg(std::path::Path::new(p)) {

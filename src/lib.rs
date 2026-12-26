@@ -15,6 +15,17 @@ pub mod settings;
 pub mod smoother;
 pub mod tap;
 pub mod vision;
+extern crate self as mausely_core;
+
+#[cfg(test)]
+#[path = "lab/features3d.rs"]
+pub mod features3d;
+#[cfg(test)]
+#[path = "lab/labcore.rs"]
+pub mod lab_labcore;
+#[cfg(test)]
+#[path = "lab/learner.rs"]
+pub mod lab_learner;
 #[cfg(windows)]
 pub mod camera;
 #[cfg(windows)]

@@ -9,6 +9,7 @@ Legend: P0 = test now, P1 = test when code/weights exist, P2 = not testable here
 | # | Model (as in the file) | What it is | Public code / weights | Platform | License | Fit for us | Priority / status |
 |---|---|---|---|---|---|---|---|
 | 1 | **MobileHand** (found in round 2; same family as the file's "light 3D" ask) | MobileNetV3-small + 3-step regressor -> MANO -> 21 3D joints + 778 vertices | code + 15 MB weights (gmntu/mobilehand); no ONNX until we exported it (5.55 MB) | CPU, works in pure-Rust tract | **no LICENSE file** in repo (ask authors) | **best**: 20-30 ms/photo in PyTorch, 2.6-5.5 ms ONNX (onnxruntime), 31-37 ms in tract; PA-MPJPE vs WiLoR 9.18 mm mean | **P0 — TESTED, works**; Rust lab EXE built (`mausely-lab.exe`) |
+| 1b | **micro-handpose** (svenflow/micro-handpose, checked 2026-12-26) | browser WebGPU port of MediaPipe Hands: palm detector 192x192 + landmark model 224x224 (EfficientNet-B0) + ROI tracking; 21 landmarks | MIT JS wrapper, weights derived from MediaPipe (Apache-2.0); ~7.7 MB weights from CDN | **WebGPU only** (Chrome/Edge 113+, Safari 18+); no CPU path | MIT | same accuracy family as the MediaPipe model we already run in pure Rust; needs WebGPU, not Windows 7 | **P2 — checked, not used** (no Windows 7 / CPU path; nothing better than our tract MediaPipe) |
 | 2 | **ReJSHand** | lightweight CNN (ConvNeXt/Hiera backbones) for hand pose + mesh, paper 2026 | GitHub daishipeng/ReJSHand has **code only**; no weights, no ONNX, no license file | claims ONNX / edge | none stated | could be the right cross-platform model, but nothing to run without training on FreiHAND (large dataset, GPU) | **P1 — BLOCKED (no weights/ONNX)**; check repo again later |
 | 3 | **fasthamer** | HaMeR (ViT-H + MANO) compiled to CoreML on Apple ANE; SOMA-X Apache-2.0 mesh by default | code + CoreML bundle (~470 MB) from Hugging Face; demo.mp4 in repo | **macOS Apple Silicon only** | code other/NOASSERTION; SOMA-X mesh Apache-2.0; MANO gated | ~0.6 ms mesh stage, ~30 FPS on M4 Air — great idea, cannot run on Windows/CPU | **P2 — NOT TESTABLE on Win7/CPU**; keep its demo.mp4 as test video source |
 | 4 | **Fast-HaMeR** | distilled HaMeR, ~40 FPS on RTX 4060 Ti | **no public repo/weights found** (GitHub search 2026-12-24) | GPU | unknown | ViT-H class, needs GPU | **P2 — no code found; not tested** |
@@ -52,8 +53,17 @@ longer uses that MLP. `src/lab/gesture3d.rs` is a small 3D rule on the
 MobileHand joints (palm frame, finger bend, pinch distance, finger count).
 With it the 3 test photos give FIST / OPEN HAND / SCROLL, same as the main
 app. The rule is not trained on a gesture dataset; live gestures may need
-tuning. Before using MobileHand in the mouse, a proper retrain of the 81
-feature MLP on MobileHand joints is still the better long-term fix.
+tuning.
+
+Round 5 (v1.1): `mausely-lab` now draws the full MANO wireframe mesh (778
+points, 1538 faces; `mano_right.bin` is MNH2 with faces) under the
+skeleton, and uses a larger palm-based crop (`labcore::hand_crop`, side
+3.6 x palm length). `mausely-train.exe` is a separate trainer: keys 1..9,0,-
+save samples in the palm frame, T trains a linear softmax (63 -> 11,
+`learner.rs`) and writes `gesture_model.bin`; `mausely-lab` then uses that
+model instead of the rule. Before using MobileHand in the mouse, a proper
+retrain of the 81 feature MLP on MobileHand joints is still the better
+long-term fix.
 
 ## Video sources from the file (for later multi-frame tests)
 
@@ -65,3 +75,15 @@ feature MLP on MobileHand joints is still the better long-term fix.
   https://www.youtube.com/watch?v=Wxui0JSesWU , https://youtu.be/mKtVg_gYwf8
 Not downloaded in this round (no video pipeline yet). The photo tests use
 `assets/testimages/{fist,pointing_up,victory}.jpg`.
+
+Round 6 (v1.2, answers "hand not found, mesh floats in the air"):
+`mausely-lab` now takes the 21 points from the same MediaPipe palm +
+`handpose_estimation_mediapipe_2023feb` tracker as the main app (accurate),
+cuts MobileHand's real training crop (box of the 21 points + 0.25 margin,
+mirrored for left hands) and fits the MANO mesh onto the 21 points with a
+similarity transform. The 2D gesture rule on MobileHand joints is gone; the
+gestures are the main app classifier + geometric signs again, or a
+`gesture_model.bin` from `mausely-train`. See `LAB.md` for numbers.
+`svenflow/micro-handpose` was checked and is not used: it is a WebGPU
+browser port of the same MediaPipe pipeline (needs Chrome 113+ / WebGPU,
+no CPU, no Windows 7).
