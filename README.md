@@ -25,6 +25,15 @@ scrolls out of sight, and a real gesture trainer made for people:
 - **`--replay <photo or folder>`:** use photos as if they came from a webcam,
   so the whole app can be tried (and gestures taught) without a camera.
 
+![Control tab](docs/ui-0.5.0-control.png)
+
+![Train tab](docs/ui-0.5.0-train.png)
+
+*(Screens above: the 0.5.0 window on Wine in a sandbox, started with
+`--replay testimages\victory.jpg`. The first shows the Control tab with the
+built-in model; the second shows the Train tab with saved samples, their
+photos and the "samples changed since the last training" warning.)*
+
 ## Download
 
 Ready builds are on the [Releases](../../releases) page:
