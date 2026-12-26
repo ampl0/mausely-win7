@@ -138,10 +138,13 @@ mausely-lab.exe --gestures my.bin       use another learned gesture model
 ```
 
 Window: left the (mirrored) picture with the yellow crop box, the blue hand
-mesh and the 21-point skeleton; right: fps, model ms, MANO ms, hand side,
-palm length in mm, the 11 gesture bars, and a line that says if a trained
-model is in use (`YOUR trained model` or `main app classifier + geometric
-signs`). ESC or the close button quits.
+mesh and the 21-point skeleton; **under the picture all gesture bars live**
+(all 11 defined gestures - 5 model classes + 6 geometric signs, or the names
+from `gesture_model.bin` when the trained model is loaded, with percent);
+right: fps, model ms, MANO ms, hand side, palm length in mm and a line that
+says if a trained model is in use (`YOUR trained model` or `main app
+classifier + geometric signs`). Window height is 812 px so all 11 bars fit
+under the 640x480 picture. ESC or the close button quits.
 
 The 3 test photos give FIST / OPEN HAND / SCROLL and palm 86-89 mm.
 
@@ -167,8 +170,10 @@ numbers of the MobileHand joints. `mausely-lab.exe` reads
 - MobileHand is trained on right hands; left hands use the mirrored crop.
 - The mesh shape is MobileHand's 3D guess: position and size are fitted to
   the 21 points, finger shape can still be wrong for unseen poses.
-- **Not in the main branch / main app:** the custom gesture trainer exists
-  only in this experimental branch and only for `mausely-lab.exe`. The main
-  `mausely.exe` (MediaPipe pipeline, `main` branch) has no "define and
-  train your own gestures" feature, and its GUI does not list trained
-  gestures.
+- The main app (`mausely.exe`) now has its own custom gesture trainer
+  (`src/custom.rs`, 81 features -> linear softmax, files
+  `custom_gestures.txt` / `custom_gestures.bin` next to `mausely.ini`) and
+  lists all built-in + custom gestures live under the webcam; it lives in
+  the main app GUI, not in the lab. The lab keeps its separate
+  `mausely-train.exe` (63 MobileHand features -> 11 fixed names,
+  `gesture_model.bin`) and lists all 11 gestures under the webcam.

@@ -5,6 +5,7 @@
 //! Windows-only input injection lives in `win7` (compiled with `cfg(windows)`).
 
 pub mod classifier;
+pub mod custom;
 pub mod features;
 pub mod geometric;
 pub mod geometry;

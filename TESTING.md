@@ -291,3 +291,51 @@ the air". Details in `experiments/3d_models/LAB.md`.
   model we already run. Not used.
 - Not tested: any GUI on real Windows; live camera; mesh smoothing.
 - Still not done: custom gesture training in the main app / main branch.
+
+## v0.4.0: custom gestures in the main app + all gestures under the webcam (round 7)
+
+What changed
+- `src/custom.rs` (new, in the library): user-defined gestures for the main
+  app. 81 hand features (`features::compute_features` on the world
+  landmarks), linear softmax over the user's gesture names, full-batch GD
+  (lr 0.5, L2 1e-3, 400 epochs). Files next to `mausely.ini`:
+  `custom_gestures.txt` (samples, `NAME<TAB>81 numbers`) and
+  `custom_gestures.bin` (model, magic `MGC1`). Names: A-Z, 0-9, space, `_`,
+  `-`, up to 24 chars, up to 24 gestures, at least 2 different names to
+  train. Active when the best custom confidence is >= 60% (`ACTIVE_CONF`).
+- `src/live.rs`: worker loads the sample and model files at start, runs
+  trainer commands from the GUI (Add sample / Undo / Train / Clear) on its
+  own thread, predicts the custom gestures each frame and publishes
+  `custom_names`, `custom_probs`, `custom_top`, `custom_counts`,
+  `custom_samples`, `custom_msg` in the snapshot. New `LiveHandle` methods:
+  `custom_add`, `custom_undo`, `custom_train`, `custom_clear`.
+- `src/gui.rs` (main app, webcam window): "YOUR GESTURES - define & teach
+  your own" section in the right panel: name box with keyboard typing
+  (`WM_CHAR`, Backspace, Enter = Add sample), buttons Add sample / Train &
+  save / Undo sample / Clear samples, status line, list of trained gestures
+  with sample count and live percent. Under the webcam the bars now list all
+  built-in gestures **and** all custom gestures live (title shows the total
+  count); the current gesture shows `NAME (yours)` when a custom gesture is
+  active. Layout grows with the number of custom gestures (scrollable).
+- `src/bin/mausely_lab.rs`: all 11 gesture bars moved from the right panel
+  to directly under the webcam picture; window height 640 -> 812 px so all
+  11 rows fit; right panel notes where the list is and where the names come
+  from.
+- `Cargo.toml` version 0.3.0 -> 0.4.0.
+
+Verified here (Linux)
+- `cargo test --lib`: 14 passed (2 new tests in `custom::tests`: train 2
+  custom gestures, probabilities > 0.9, best class right, save + load round
+  trip; one name is rejected; names are cleaned).
+- `cargo +nightly check` for `x86_64-win7-windows-gnu` of `mausely`,
+  `mausely-lab`, `mausely-train`: no errors.
+- `sh build-win7.sh`: exit 0, both targets (x86-64 and i686) built
+  (version 0.4.0). Sizes: mausely x64 26,149,376 B (md5
+  `02ab8d2ec1f5a8aebdcbb93eac0acf59`), x86 22,069,760 B; lab x64
+  26,275,840 B (md5 `1eeb5e7b2bfa55f96c81d8b94e520377`).
+
+Not verified (no Windows / Wine here)
+- Typing in the name box, clicking Add sample / Train / Undo / Clear,
+  the custom list under the webcam, and the lab bars under the picture were
+  not seen on a real screen. Only the library learner and the builds were
+  checked.

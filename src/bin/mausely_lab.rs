@@ -199,7 +199,7 @@ mod lab {
     const C_MESH: u32 = rgb(118, 148, 196);
 
     const WIN_W: i32 = 980;
-    const WIN_H: i32 = 640;
+    const WIN_H: i32 = 812;
     const VID: (i32, i32, i32, i32) = (12, 44, 640, 480);
     const PANEL_X: i32 = 668;
 
@@ -510,26 +510,39 @@ mod lab {
             line(&format!("error: {e}"), C_RED, fonts.tiny, &mut y);
         }
         y += 8;
-        line("GESTURES:", C_ACCENT, fonts.bold, &mut y);
-        for i in 0..NUM_POSES {
-            let p = if st.hand { st.probs[i].clamp(0.0, 1.0) } else { 0.0 };
-            let active = st.hand && st.pose_index == Some(i);
-            let col = if active { C_TEXT } else if p > 0.2 { C_MUTED } else { rgb(90, 100, 114) };
-            text(mem, if active { fonts.bold } else { fonts.small }, px, y, POSE_NAMES[i], col);
-            let pct = if st.hand { format!("{:.0}%", p * 100.0) } else { "-".into() };
-            text(mem, fonts.small, px + 200, y, &pct, col);
-            // Small bar.
-            let bw = 80;
-            fill(mem, px + 210, y + 6, px + 210 + bw, y + 14, rgb(52, 64, 78));
-            let w = (p * bw as f32).round() as i32;
-            if w > 2 {
-                fill(mem, px + 210, y + 6, px + 210 + w, y + 14, if active { C_ACCENT } else { rgb(70, 100, 130) });
-            }
-            y += 22;
+        line("ALL GESTURES: listed live under the webcam", C_ACCENT, fonts.bold, &mut y);
+        if st.learned.is_some() {
+            line("names come from gesture_model.bin (mausely-train)", C_MUTED, fonts.tiny, &mut y);
+        } else {
+            line("5 model gestures + 6 geometric signs = 11", C_MUTED, fonts.tiny, &mut y);
         }
         text(mem, fonts.tiny, px, WIN_H - 52, "Blue lines: MANO hand mesh (778 points), fitted.", C_MUTED);
         text(mem, fonts.tiny, px, WIN_H - 36, "Green: 21 hand points from the landmark model.", C_MUTED);
         text(mem, fonts.tiny, px, WIN_H - 20, "ESC or close button quits.", C_MUTED);
+
+        // All gestures live, right under the webcam: every defined gesture
+        // (the 5 model classes + 6 geometric signs, or all names from
+        // gesture_model.bin when the trained model is loaded).
+        let lx = vx;
+        let bars_title_y = vy + vh + 10;
+        text(mem, fonts.bold, lx, bars_title_y, "ALL GESTURES - LIVE (every defined gesture, not only 5)", C_MUTED);
+        let bar_x = lx + 170;
+        let bar_w = 360;
+        for i in 0..NUM_POSES {
+            let row_y = bars_title_y + 22 + i as i32 * 22;
+            let p = if st.hand { st.probs[i].clamp(0.0, 1.0) } else { 0.0 };
+            let active = st.hand && st.pose_index == Some(i);
+            let col = if active { C_TEXT } else { C_MUTED };
+            text(mem, if active { fonts.bold } else { fonts.small }, lx + 4, row_y, POSE_NAMES[i], col);
+            fill(mem, bar_x, row_y + 4, bar_x + bar_w, row_y + 15, rgb(52, 64, 78));
+            let w = (p * bar_w as f32).round() as i32;
+            if w >= 4 {
+                let bc = if active { C_ACCENT } else { rgb(70, 100, 130) };
+                fill(mem, bar_x, row_y + 4, bar_x + w, row_y + 15, bc);
+            }
+            let pct = if st.hand { format!("{:.0}%", p * 100.0) } else { "-".into() };
+            text(mem, fonts.small, bar_x + bar_w + 10, row_y, &pct, col);
+        }
 
         BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
