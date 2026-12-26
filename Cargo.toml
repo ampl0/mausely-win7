@@ -1,6 +1,6 @@
 [package]
 name = "mausely-win7"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Lightweight, fast hand-gesture mouse for Windows 7 and newer (Rust port of mausely core)."
 license = "MIT"
@@ -12,6 +12,14 @@ path = "src/lib.rs"
 [[bin]]
 name = "mausely"
 path = "src/main.rs"
+
+[[bin]]
+name = "mausely-lab"
+path = "src/bin/mausely_lab.rs"
+
+[[bin]]
+name = "mausely-train"
+path = "src/bin/mausely_train.rs"
 
 [features]
 default = []

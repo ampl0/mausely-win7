@@ -10,8 +10,12 @@ Ready builds are on the [Releases](../../releases) page:
 
 | File | What it is |
 |---|---|
-| `mausely-x86_64-win7.zip` | **64-bit Windows 7** — EXE + `models` + test photos + README |
-| `mausely-win7-full.zip` | Everything: 64-bit EXE, 32-bit EXE, models, test photos, README |
+| `mausely-0.4.0-64bit.zip` | **64-bit Windows 7** main app — `mausely-x86_64-win7.exe` + `models` + test photos + README |
+| `mausely-0.4.0-32bit.zip` | **32-bit Windows 7** main app — `mausely-i686-win7.exe` + `models` + test photos + README |
+| `mausely-0.4.0-nomodel-64bit.zip` | 64-bit EXE only, **without** the big ONNX models (use your own `models` folder) |
+| `mausely-lab-1.2-64bit.zip` | Lab 1.2 (64-bit): 21 points + 3D mesh + `mausely-train.exe` + models |
+| `mausely-lab-1.2-32bit.zip` | Lab 1.2 (32-bit) |
+| `mausely-lab-1.2-nomodel-64bit.zip` | Lab 1.2 64-bit without the big ONNX models |
 
 No installer. No admin rights. No DLLs to copy, no Visual C++ runtime, no Python.
 The EXE imports only DLLs that Windows 7 SP1 already has (kernel32, msvcrt,
@@ -34,14 +38,16 @@ ntdll, mf, mfplat, mfreadwrite, ole32, user32, ...).
    - left: live camera view with the hand skeleton drawn on it and an outline
      of the active hand area (in test mode: a fake desktop with a drawn
      circle - see "Settings, calibration and test mode" below);
-   - below the video: a live bar and percent for **all 11 gestures** (5 model
-     classes + 6 geometry gestures) and a "Pause video" button that freezes
-     the camera and the preview;
+   - below the video: a live bar and percent for **every defined gesture** -
+     the 11 built-in gestures (5 model classes + 6 geometry gestures) **and
+     all custom gestures you trained**, live, plus a "Pause video" button
+     that freezes the camera and the preview;
    - right: a big clickable status box (green = ON, gray = OFF, amber =
      paused / calibrating), the current gesture and the function it runs,
      the side of the hand it sees (RIGHT or LEFT), fps / timing, the settings
      buttons (including the hold time of the stop/resume gesture and which
-     hand to use), the gesture-to-function list and "Exit";
+     hand to use), the gesture-to-function list, the **"YOUR GESTURES -
+     define & teach your own"** trainer and "Exit";
    - every control is drawn directly on the window page, so nothing can
      disappear when the window is resized or scrolled; on narrow screens the
      camera column shrinks and the right panel stays visible;
@@ -162,6 +168,33 @@ ME, THREE, FOUR). Each of the 11 gestures can run any of 6 functions (move,
 left click, right click, scroll, pause/resume, off), so there are 66
 assignments to choose from.
 
+## Teach your own gestures (in the main app and its webcam window)
+
+The main app has a custom gesture trainer directly in the right panel, under
+"YOUR GESTURES - define & teach your own":
+
+1. Click the name box and type a name (for example `MY SIGN`). Keys A-Z, 0-9,
+   space, `_`, `-`; Enter adds a sample, Backspace deletes. Names are stored
+   in upper case, up to 24 characters, up to 24 custom gestures.
+2. Show the hand in the camera, make your sign, click **Add sample**. Do it
+   3-5 times with small changes of angle and distance. The buttons
+   **Undo sample** and **Clear samples** fix mistakes.
+3. Click **Train & save custom gestures**. The app learns a small linear
+   softmax model (81 hand features -> your gesture names) in pure Rust and
+   saves it next to `mausely.ini`:
+   - `custom_gestures.txt` - the saved samples
+   - `custom_gestures.bin` - the trained model (loaded at the next start)
+4. From then on every trained gesture is listed **live under the webcam**
+   with a bar and percent (section "YOUR GESTURES (trained by you)") and
+   also in the right panel with its sample count and percent. When the best
+   custom gesture has 60% or more confidence the current gesture shows as
+   `NAME (yours)`.
+
+Custom gestures are listed and shown live; they do not replace the 11
+built-in gestures or their functions. The lab app (`mausely-lab.exe`) lists
+all 11 of its gestures under the webcam too, and takes the names from
+`gesture_model.bin` when the separate `mausely-train.exe` trainer is used.
+
 While calibrating, gestures are paused and the pointer is frozen. The pointer
 stays inside the calibrated area. The green outline on the camera picture
 shows the active area. The fake-mouse circle is click-through (it does not
@@ -218,8 +251,9 @@ Verified on Linux:
   - `fist.jpg` → FIST (0.95), `pointing_up.jpg` → MOVE (0.96),
     `victory.jpg` → SCROLL (0.86); presence 0.99; palm size 0.09 m.
 - PE import check: both EXEs use subsystem 6.0 and only Windows 7 DLLs.
-- Core logic selftest passes. `cargo test --offline`: 15 integration tests +
-  unit tests in `geometric`, `tap`, `gesture_net` all pass.
+- Core logic selftest passes. `cargo test --lib`: 14 unit tests pass,
+  including the custom gesture learner (`custom::tests`: train 2 gestures,
+  predict, save + load the model file).
 - Hand side from the model on the test photos: all three are RIGHT hands
   (handedness 0.994-0.999); `--image` prints side, handedness percent and
   the percent of all 11 gestures.
@@ -227,18 +261,19 @@ Verified on Linux:
   photos (`cargo run --example parity`: max diff 0.000000); on this VM one
   call takes 4.6 µs baked vs 8.3 µs through tract.
 - Experimental branch `experimental/3d-non-mediapipe` (not main): runs
-  non-MediaPipe and 3D hand models on the same test photos (OpenMMLab
-  RTMPose-m hand; WiLoR 3D; MobileHand 3D; our tiny 2D->3D lifter). Light 3D
-  candidate found: **MobileHand** (15 MB, non-MediaPipe, 21 3D joints + 778
-  vertices). Its ONNX network (5.55 MB, 224x224 fp32) runs in 2.6-5.5 ms
-  (onnxruntime) or 31.5 ms in pure-Rust tract, PA-MPJPE 9.18 mm against
-  WiLoR on the test photos. Not in the EXE yet: needs a non-MediaPipe hand
-  crop detector, the MANO joint layer in Rust (~150 lines of matrix math), and
-  the MobileHand repo has no license file. Our own synthetic-trained lifter
-  (121 KB) gave no real depth on real photos. A small Rust test bench
-  (`mausely-lab`, Win32 GUI) for this model is on the branch and in the
-  `lab-v0.1` pre-release. Every model from the ideas file is checked one by
-  one in `experiments/3d_models/MODELS.md`; lab details in `LAB.md`.
+  non-MediaPipe and 3D hand models on the same test photos with Python
+  (OpenMMLab RTMPose-m hand ONNX; WiLoR 3D hand reconstruction). See
+  `experiments/3d_models/README.md` on that branch. These models are not in
+  the EXE: RTMPose is 2D only, and WiLoR needs ~2 GB of Python/PyTorch and
+  about 5 s per frame on CPU.
+- Lab v1.2 (experimental branch, separate EXEs `mausely-lab.exe` and
+  `mausely-train.exe`, 64-bit and 32-bit): 21 hand points from the MediaPipe
+  hand landmark model (same as the main app), MobileHand 3D -> MANO mesh
+  wireframe (778 points) fitted onto those points, the gesture trainer, and
+  all gesture bars live under the webcam. The main app has its own custom
+  gesture trainer (`src/custom.rs`, `custom_gestures.*`) and lists all
+  built-in + custom gestures live under the webcam too. GUI not run on real
+  Windows yet; see `experiments/3d_models/LAB.md`.
 - Faster model check: the MediaPipe "hand_landmark_lite" ONNX from GitHub
   (Daming-TF/Mediapipe-hands) is the same 1.01M-parameter network with NCHW
   input (6.6 ms vs 7.4 ms in onnxruntime, same accuracy family), so it is not

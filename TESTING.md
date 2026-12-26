@@ -241,3 +241,101 @@ Not in the EXE. Python scripts in `experiments/3d_models/` on that branch:
   0.05-0.07 m on the 3 photos.
 Both are too heavy for old Windows 7 PCs; that is why they stay on the
 branch.
+
+### Lab v1.1: mesh drawing, larger crop, gesture trainer (round 5)
+
+- Mesh: `mano_right.bin` is MNH2 (MNH1 + `u32 nf` + faces, 1485440 bytes).
+  `Mano::faces()` gives 1538 triangles; `mausely-lab` draws the 778-vertex
+  wireframe (blue) under the 21-point skeleton. Not seen on screen yet.
+- Crop: `labcore::hand_crop` (centre = mean of palm keypoints 0..6 + 0.5 x
+  palm length toward p2, side = 3.6 x palm length). Against RTMPose 2D
+  points on the 3 photos: mean joint error 25.7 / 24.5 / 18.2 px (fist /
+  pointing / victory), gestures FIST / OPEN HAND / SCROLL correct. Old
+  smaller crops (k <= 2.4) cut the fingers and gave wrong gestures.
+- Gesture trainer: `mausely-train.exe` saves samples (`gesture_samples.txt`),
+  T learns a linear softmax (63 features -> 11 gestures, `learner.rs`) and
+  writes `gesture_model.bin` (magic `MGH1`); `mausely-lab` then reports
+  `YOUR trained model`.
+- Host test `examples/lab_learn.rs` (7 samples, loss 0.093): FIST 99%,
+  OPEN HAND 86%, SCROLL 86%.
+- `cargo test --lib`: learner unit test passes.
+- Windows 7 cross-build: 4 EXEs (`mausely-lab`, `mausely-train`; x64 and
+  x86) built with `./build-win7.sh`, exit 0.
+- Not tested: any GUI on real Windows; live camera; speed on old CPUs.
+
+### Lab v1.2: landmark model points + fitted mesh (round 6)
+
+Answer to the user report on v1.1: "hand is not found, the mesh floats in
+the air". Details in `experiments/3d_models/LAB.md`.
+
+- 21 points + hand side now come from `HandTracker` (MediaPipe palm detector
+  + `handpose_estimation_mediapipe_2023feb.onnx`, ROI tracking), the same
+  models as the main app. `examples/lab_eval.rs`: 40 of 60 real web photos
+  (Wikimedia Commons hand gestures) and all 3 test photos find a hand.
+- Crop: `labcore::crop_from_points` = box of the 21 points + 0.25 margin
+  (MobileHand's training crop); left hand = crop of the mirrored picture.
+- Mesh: `labcore::fit_similarity` fits the model 2D points onto the 21
+  landmark points; the 778 vertices get the same transform (mesh sits on
+  the hand). 3 test photos, palm lengths: raw 0.27 / 0.22 / 0.21 -> after
+  fit 0.18 / 0.18 / 0.15 (mean 0.17 palm, about 15 mm); gestures FIST /
+  OPEN HAND / SCROLL, palm 87-89 mm. 40 web photos: 0.70 -> 0.45 palm.
+- Gestures: main app classifier (world points) + 6 geometric signs;
+  `gesture3d.rs` no longer used by the EXE. `mausely-train` updated to the
+  same points/crop; `gesture_model.bin` still overrides the 11 names.
+- Unit tests: `cargo test --lib` 12 pass (new: similarity fit, crop box).
+- `./build-win7.sh` exit 0; zips `mausely-lab-1.2-64bit.zip` (28.4 MB),
+  `-32bit.zip` (27.2 MB), `-nomodel-64bit.zip` (22.0 MB); the two zips with
+  models now also carry `models/handpose_estimation_mediapipe_2023feb.onnx`.
+- Checked `svenflow/micro-handpose`: WebGPU browser port of MediaPipe
+  Hands; not usable on Windows 7 / CPU pure Rust, and the same landmark
+  model we already run. Not used.
+- Not tested: any GUI on real Windows; live camera; mesh smoothing.
+- Still not done: custom gesture training in the main app / main branch.
+
+## v0.4.0: custom gestures in the main app + all gestures under the webcam (round 7)
+
+What changed
+- `src/custom.rs` (new, in the library): user-defined gestures for the main
+  app. 81 hand features (`features::compute_features` on the world
+  landmarks), linear softmax over the user's gesture names, full-batch GD
+  (lr 0.5, L2 1e-3, 400 epochs). Files next to `mausely.ini`:
+  `custom_gestures.txt` (samples, `NAME<TAB>81 numbers`) and
+  `custom_gestures.bin` (model, magic `MGC1`). Names: A-Z, 0-9, space, `_`,
+  `-`, up to 24 chars, up to 24 gestures, at least 2 different names to
+  train. Active when the best custom confidence is >= 60% (`ACTIVE_CONF`).
+- `src/live.rs`: worker loads the sample and model files at start, runs
+  trainer commands from the GUI (Add sample / Undo / Train / Clear) on its
+  own thread, predicts the custom gestures each frame and publishes
+  `custom_names`, `custom_probs`, `custom_top`, `custom_counts`,
+  `custom_samples`, `custom_msg` in the snapshot. New `LiveHandle` methods:
+  `custom_add`, `custom_undo`, `custom_train`, `custom_clear`.
+- `src/gui.rs` (main app, webcam window): "YOUR GESTURES - define & teach
+  your own" section in the right panel: name box with keyboard typing
+  (`WM_CHAR`, Backspace, Enter = Add sample), buttons Add sample / Train &
+  save / Undo sample / Clear samples, status line, list of trained gestures
+  with sample count and live percent. Under the webcam the bars now list all
+  built-in gestures **and** all custom gestures live (title shows the total
+  count); the current gesture shows `NAME (yours)` when a custom gesture is
+  active. Layout grows with the number of custom gestures (scrollable).
+- `src/bin/mausely_lab.rs`: all 11 gesture bars moved from the right panel
+  to directly under the webcam picture; window height 640 -> 812 px so all
+  11 rows fit; right panel notes where the list is and where the names come
+  from.
+- `Cargo.toml` version 0.3.0 -> 0.4.0.
+
+Verified here (Linux)
+- `cargo test --lib`: 14 passed (2 new tests in `custom::tests`: train 2
+  custom gestures, probabilities > 0.9, best class right, save + load round
+  trip; one name is rejected; names are cleaned).
+- `cargo +nightly check` for `x86_64-win7-windows-gnu` of `mausely`,
+  `mausely-lab`, `mausely-train`: no errors.
+- `sh build-win7.sh`: exit 0, both targets (x86-64 and i686) built
+  (version 0.4.0). Sizes: mausely x64 26,149,376 B (md5
+  `02ab8d2ec1f5a8aebdcbb93eac0acf59`), x86 22,069,760 B; lab x64
+  26,275,840 B (md5 `1eeb5e7b2bfa55f96c81d8b94e520377`).
+
+Not verified (no Windows / Wine here)
+- Typing in the name box, clicking Add sample / Train / Undo / Clear,
+  the custom list under the webcam, and the lab bars under the picture were
+  not seen on a real screen. Only the library learner and the builds were
+  checked.

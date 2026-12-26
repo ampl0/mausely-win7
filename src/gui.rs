@@ -241,6 +241,7 @@ const WM_PAINT: u32 = 15;
 const WM_CLOSE: u32 = 16;
 const WM_ERASEBKGND: u32 = 20;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_TIMER: u32 = 0x0113;
 const WM_VSCROLL: u32 = 0x0115;
 const WM_MOUSEWHEEL: u32 = 0x020A;
@@ -299,7 +300,14 @@ const ID_FAST: usize = 25;
 const ID_HAND: usize = 26;
 const ID_BEEP: usize = 27;
 /// First ID of the gesture-function buttons (OPEN HAND .. FOUR).
+/// First ID of the gesture-function buttons (OPEN HAND .. FOUR).
 const ID_GEST_BASE: usize = 40;
+/// Custom gesture trainer controls.
+const ID_NAME_BOX: usize = 30;
+const ID_CUSTOM_ADD: usize = 31;
+const ID_CUSTOM_TRAIN: usize = 32;
+const ID_CUSTOM_UNDO: usize = 33;
+const ID_CUSTOM_CLEAR: usize = 34;
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -430,6 +438,14 @@ struct Layout {
     status: Rect,
     row_y: i32,
     gest_y: i32,
+    cust_label_y: i32,
+    cust_name: Rect,
+    cust_add: Rect,
+    cust_train: Rect,
+    cust_undo: Rect,
+    cust_clear: Rect,
+    cust_msg_y: i32,
+    cust_list_y: i32,
     hint: Rect,
     exit: Rect,
 }
@@ -450,13 +466,22 @@ impl Default for Layout {
             status: Rect::default(),
             row_y: 0,
             gest_y: 0,
+            cust_label_y: 0,
+            cust_name: Rect::default(),
+            cust_add: Rect::default(),
+            cust_train: Rect::default(),
+            cust_undo: Rect::default(),
+            cust_clear: Rect::default(),
+            cust_msg_y: 0,
+            cust_list_y: 0,
             hint: Rect::default(),
             exit: Rect::default(),
         }
     }
 }
 
-fn compute_layout(cw: i32, _ch: i32) -> Layout {
+fn compute_layout(cw: i32, _ch: i32, custom_rows: i32) -> Layout {
+    let custom_rows = custom_rows.max(0);
     let cw = cw.max(200);
     // Keep the right panel visible at any window width: the camera column
     // shrinks first, then the panel.
@@ -471,7 +496,8 @@ fn compute_layout(cw: i32, _ch: i32) -> Layout {
     let bars_y0 = bars_label_y + 22;
     let bars_x = left_x + 122;
     let bars_w = (left_w - 122 - 56).max(60);
-    let pause_t = bars_y0 + NUM_POSES as i32 * 18 + 12;
+    let custom_in_bars = if custom_rows > 0 { custom_rows * 18 + 26 } else { 0 };
+    let pause_t = bars_y0 + NUM_POSES as i32 * 18 + custom_in_bars + 12;
     let pause = Rect::new(left_x, pause_t, left_x + left_w, pause_t + 30);
 
     let panel_t = 8;
@@ -483,7 +509,18 @@ fn compute_layout(cw: i32, _ch: i32) -> Layout {
     let gest_label_y = rows_bottom + 16;
     let gest_y = gest_label_y + 18;
     let gest_bottom = gest_y + NUM_POSES as i32 * GEST_ROW_H;
-    let hint = Rect::new(px, gest_bottom + 8, px + pw, gest_bottom + 8 + 38);
+    // Custom gesture trainer: name box, buttons, status line, list of taught gestures.
+    let cust_label_y = gest_bottom + 14;
+    let cust_name = Rect::new(px, cust_label_y + 18, px + pw, cust_label_y + 18 + 26);
+    let cust_add = Rect::new(px, cust_name.b + 6, px + pw, cust_name.b + 6 + 26);
+    let cust_train = Rect::new(px, cust_add.b + 4, px + pw, cust_add.b + 4 + 26);
+    let c_half = pw / 2;
+    let cust_undo = Rect::new(px, cust_train.b + 4, px + c_half - 2, cust_train.b + 4 + 26);
+    let cust_clear = Rect::new(px + c_half + 2, cust_train.b + 4, px + pw, cust_train.b + 4 + 26);
+    let cust_msg_y = cust_undo.b + 6;
+    let cust_list_y = cust_msg_y + 30;
+    let cust_bottom = cust_list_y + custom_rows * 22 + 6;
+    let hint = Rect::new(px, cust_bottom, px + pw, cust_bottom + 38);
     let exit = Rect::new(px, hint.b + 6, px + pw, hint.b + 36);
     let panel = Rect::new(panel_x, panel_t, panel_x + panel_w, exit.b + 8);
     let left_bottom = pause.b + 12;
@@ -503,6 +540,14 @@ fn compute_layout(cw: i32, _ch: i32) -> Layout {
         status,
         row_y,
         gest_y,
+        cust_label_y,
+        cust_name,
+        cust_add,
+        cust_train,
+        cust_undo,
+        cust_clear,
+        cust_msg_y,
+        cust_list_y,
         hint,
         exit,
     }
@@ -523,6 +568,10 @@ struct GuiState {
     hits: Vec<Hit>,
     hover: Option<usize>,
     mouse: (i32, i32),
+    /// Text typed into the custom gesture name box.
+    name_input: String,
+    /// True while the name box has keyboard focus.
+    name_focus: bool,
 }
 
 static STATE: AtomicPtr<GuiState> = AtomicPtr::new(std::ptr::null_mut());
@@ -661,7 +710,8 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
     if w <= 0 || h <= 0 {
         return;
     }
-    let lay = compute_layout(w, h);
+    let snap = st.handle.snapshot();
+    let lay = compute_layout(w, h, snap.custom_names.len() as i32);
     let mem = CreateCompatibleDC(target);
     let bmp = CreateCompatibleBitmap(target, w, h);
     let old_bmp = SelectObject(mem, bmp);
@@ -671,9 +721,8 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
     // Scroll the whole page: every draw call below uses page coordinates.
     SetViewportOrgEx(mem, 0, -st.scroll_y, std::ptr::null_mut());
 
-    let snap = st.handle.snapshot();
     let mut hits: Vec<Hit> = Vec::new();
-    draw_panel(mem, &st.fonts, st.hover, &snap, &lay, &mut hits);
+    draw_panel(mem, &st.fonts, st, &snap, &lay, &mut hits);
     if snap.test_mode {
         draw_test_screen(mem, &st.fonts, &snap, &lay);
     } else {
@@ -694,6 +743,9 @@ unsafe fn paint(hwnd: HWND, st: &mut GuiState, target: HDC) {
 
     st.hits = hits;
     st.page_h = lay.page_h;
+    let mut cr2 = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(hwnd, &mut cr2);
+    sync_scrollbar(hwnd, st, cr2.bottom - cr2.top);
 }
 
 /// Paint the small always-on-top fake-mouse circle.
@@ -987,7 +1039,9 @@ unsafe fn draw_test_screen(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layou
 
 unsafe fn draw_bars(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layout) {
     let left = lay.vid.l;
-    draw_text(hdc, fonts.label, left + 4, lay.bars_label_y, "GESTURE CONFIDENCE - ALL 11 GESTURES", C_MUTED);
+    let total = NUM_POSES + snap.custom_names.len();
+    let title = format!("GESTURE CONFIDENCE - ALL {total} GESTURES (built-in + yours)");
+    draw_text(hdc, fonts.label, left + 4, lay.bars_label_y, &title, C_MUTED);
     let best = if snap.hand_valid {
         (0..NUM_POSES).max_by(|&a, &b| {
             snap.pose_probs[a].partial_cmp(&snap.pose_probs[b]).unwrap_or(std::cmp::Ordering::Equal)
@@ -1012,6 +1066,31 @@ unsafe fn draw_bars(hdc: HDC, fonts: &Fonts, snap: &Snapshot, lay: &Layout) {
         let pct = if snap.hand_valid { format!("{:.0}%", p * 100.0) } else { "-".to_string() };
         draw_text(hdc, fonts.tiny, bx + bw + 10, y - 1, &pct, label_color);
     }
+    // Gestures taught by the user, live under the webcam too.
+    if !snap.custom_names.is_empty() {
+        let mut y = lay.bars_y0 + NUM_POSES as i32 * 18 + 8;
+        draw_text(hdc, fonts.label, left + 4, y, "YOUR GESTURES (trained by you)", C_ACCENT);
+        y += 18;
+        for (ci, name) in snap.custom_names.iter().enumerate() {
+            let p = if snap.hand_valid {
+                snap.custom_probs.get(ci).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let active = snap.hand_valid && snap.custom_top == Some(ci);
+            let label_color = if active { C_TEXT } else { C_MUTED };
+            draw_text(hdc, if active { fonts.body_bold } else { fonts.tiny }, left + 4, y - 1, name, label_color);
+            fill_round(hdc, bx, y + 2, bx + bw, y + 13, 5, C_BAR_BG);
+            let fill = (p * bw as f32).round() as i32;
+            if fill >= 6 {
+                let col = if active { C_GREEN } else { rgb(70, 100, 130) };
+                fill_round(hdc, bx, y + 2, bx + fill, y + 13, 5, col);
+            }
+            let pct = if snap.hand_valid { format!("{:.0}%", p * 100.0) } else { "-".to_string() };
+            draw_text(hdc, fonts.tiny, bx + bw + 10, y - 1, &pct, label_color);
+            y += 18;
+        }
+    }
 }
 
 /// One settings row: label text on the left, '-' and '+' buttons on the right.
@@ -1029,8 +1108,9 @@ unsafe fn stepper_row(
 }
 
 unsafe fn draw_panel(
-    hdc: HDC, fonts: &Fonts, hover: Option<usize>, snap: &Snapshot, lay: &Layout, hits: &mut Vec<Hit>,
+    hdc: HDC, fonts: &Fonts, st: &GuiState, snap: &Snapshot, lay: &Layout, hits: &mut Vec<Hit>,
 ) {
+    let hover = st.hover;
     let panel = lay.panel;
     let px = lay.px;
     let pw = lay.pw;
@@ -1272,6 +1352,61 @@ unsafe fn draw_panel(
         );
     }
 
+    // Custom gestures: define / teach your own gesture with the webcam.
+    let cl = lay.cust_label_y;
+    fill_rect(hdc, px, cl - 8, px + pw, cl - 7, C_PANEL2);
+    draw_text(hdc, fonts.label, px + 1, cl, "YOUR GESTURES - define & teach your own", C_ACCENT);
+    let nr = lay.cust_name;
+    fill_round(hdc, nr.l, nr.t, nr.r, nr.b, 5, C_BG);
+    outline_round(hdc, nr.l, nr.t, nr.r, nr.b, 5, if st.name_focus { C_ACCENT } else { rgb(74, 92, 112) });
+    let name_show = if st.name_input.is_empty() {
+        if st.name_focus { "|".to_string() } else { "Click here and type a name (e.g. MY SIGN)".to_string() }
+    } else if st.name_focus {
+        format!("{}|", st.name_input)
+    } else {
+        st.name_input.clone()
+    };
+    draw_text(
+        hdc, fonts.small, nr.l + 8, nr.t + 6, &name_show,
+        if st.name_input.is_empty() && !st.name_focus { C_GRAY } else { C_TEXT },
+    );
+    hits.push(Hit { id: ID_NAME_BOX, r: nr });
+    button(
+        hdc, fonts.small, ID_CUSTOM_ADD, lay.cust_add,
+        &format!("Add sample of this hand to '{}'", if st.name_input.trim().is_empty() { "?" } else { st.name_input.trim() }),
+        C_BTN, hover == Some(ID_CUSTOM_ADD), hits,
+    );
+    button(hdc, fonts.small, ID_CUSTOM_TRAIN, lay.cust_train, "Train & save custom gestures", C_BTN_ON, hover == Some(ID_CUSTOM_TRAIN), hits);
+    button(hdc, fonts.small, ID_CUSTOM_UNDO, lay.cust_undo, "Undo sample", C_BTN, hover == Some(ID_CUSTOM_UNDO), hits);
+    button(hdc, fonts.small, ID_CUSTOM_CLEAR, lay.cust_clear, "Clear samples", C_BTN, hover == Some(ID_CUSTOM_CLEAR), hits);
+    let msg = if snap.custom_msg.is_empty() {
+        "1) type a name  2) show the hand and press Add sample 3-5 times  3) Train & save.".to_string()
+    } else {
+        snap.custom_msg.clone()
+    };
+    draw_text_rect(
+        hdc, fonts.tiny,
+        RECT { left: px + 1, top: lay.cust_msg_y, right: px + pw, bottom: lay.cust_msg_y + 28 },
+        &msg, C_MUTED, DT_LEFT | DT_WORDBREAK,
+    );
+    if snap.custom_names.is_empty() {
+        draw_text(hdc, fonts.tiny, px + 1, lay.cust_list_y, "No custom gestures trained yet.", C_GRAY);
+    }
+    for (ci, name) in snap.custom_names.iter().enumerate() {
+        let y = lay.cust_list_y + ci as i32 * 22;
+        let cnt = snap.custom_counts.get(ci).copied().unwrap_or(0);
+        let active = snap.hand_valid && snap.custom_top == Some(ci);
+        let pct = if snap.hand_valid {
+            let p = snap.custom_probs.get(ci).copied().unwrap_or(0.0);
+            format!("{:.0}%", p * 100.0)
+        } else {
+            "-".to_string()
+        };
+        let col = if active { C_TEXT } else { C_GRAY };
+        draw_text(hdc, if active { fonts.body_bold } else { fonts.small }, px + 1, y + 2, name, col);
+        draw_text(hdc, fonts.tiny, px + pw - 96, y + 3, &format!("{cnt} smp  {pct}"), C_MUTED);
+    }
+
     // Hint / calibration status.
     let hint_text = if snap.cal_hint.is_empty() {
         "Click the status box to start or stop control. Ctrl+Alt+M works everywhere. Mouse wheel or the scroll bar shows everything."
@@ -1299,6 +1434,11 @@ fn gesture_text(snap: &Snapshot) -> String {
         "CALIBRATING".to_string()
     } else if !snap.hand_valid {
         "No hand".to_string()
+    } else if let Some(ci) = snap.custom_top {
+        match snap.custom_names.get(ci) {
+            Some(n) => format!("{n} (yours)"),
+            None => "-".to_string(),
+        }
     } else {
         match snap.pose {
             Some(p) => POSE_NAMES[p as usize].to_string(),
@@ -1328,6 +1468,10 @@ fn gesture_func_text(snap: &Snapshot) -> String {
     } else if snap.settings.calibrating {
         "Calibration is running - gestures are paused.".to_string()
     } else if snap.hand_valid {
+        if let Some(ci) = snap.custom_top {
+            let n = snap.custom_names.get(ci).cloned().unwrap_or_default();
+            return format!("Your custom gesture '{n}' (listed under webcam)");
+        }
         match (snap.pose, snap.func) {
             (Some(p), Some(f)) => format!("'{}' runs: {}", POSE_NAMES[p as usize], f.name()),
             _ => "-".to_string(),
@@ -1368,7 +1512,7 @@ unsafe fn sync_scrollbar(hwnd: HWND, st: &GuiState, ch: i32) {
 
 unsafe fn on_layout_changed(hwnd: HWND, st: &mut GuiState) {
     let (cw, ch) = client_size(hwnd);
-    let lay = compute_layout(cw, ch);
+    let lay = compute_layout(cw, ch, st.handle.snapshot().custom_names.len() as i32);
     st.page_h = lay.page_h;
     let max_scroll = (st.page_h - ch).max(0);
     st.scroll_y = st.scroll_y.clamp(0, max_scroll);
@@ -1506,8 +1650,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         break;
                     }
                 }
+                st.name_focus = chosen == Some(ID_NAME_BOX);
                 if let Some(id) = chosen {
                     handle_command(st, hwnd, id);
+                }
+            }
+            0
+        }
+        WM_CHAR => {
+            if !st_ptr.is_null() {
+                let st = &mut *st_ptr;
+                if st.name_focus {
+                    let c = wp as u32;
+                    if c == 8 || c == 127 {
+                        st.name_input.pop();
+                    } else if c == 13 {
+                        handle_command(st, hwnd, ID_CUSTOM_ADD);
+                    } else if c >= 32 && c < 127 && st.name_input.len() < 24 {
+                        st.name_input.push((c as u8).to_ascii_uppercase() as char);
+                    }
                 }
             }
             0
@@ -1576,6 +1737,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// A settings button or mode button was clicked.
 unsafe fn handle_command(st: &mut GuiState, hwnd: HWND, id: usize) {
+    match id {
+        ID_NAME_BOX => {
+            st.name_focus = true;
+            return;
+        }
+        ID_CUSTOM_ADD => {
+            if st.name_input.trim().is_empty() {
+                st.name_focus = true;
+            } else {
+                st.handle.custom_add(&st.name_input);
+            }
+            return;
+        }
+        ID_CUSTOM_TRAIN => {
+            st.handle.custom_train();
+            return;
+        }
+        ID_CUSTOM_UNDO => {
+            st.handle.custom_undo();
+            return;
+        }
+        ID_CUSTOM_CLEAR => {
+            st.handle.custom_clear();
+            return;
+        }
+        _ => {}
+    }
     if id >= ID_GEST_BASE && id < ID_GEST_BASE + NUM_POSES {
         let snap = st.handle.snapshot();
         let mut s = snap.settings.clone();
@@ -1801,6 +1989,8 @@ pub fn run(models: &Path, camera_index: usize) {
         }
 
         let mut state = Box::new(GuiState {
+            name_input: String::new(),
+            name_focus: false,
             handle,
             fonts,
             flip: Vec::new(),
